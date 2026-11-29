@@ -22,6 +22,7 @@ from printcost.core.analyzer import (render_pdf_page, apply_preview_mode, comput
 from printcost.ui.full_preview_dialog import FullPreviewDialog
 from printcost.ui.print_helper import print_pdf, print_duplex
 from printcost.ui.receipt import ReceiptDialog
+from printcost.ui.payment_dialog import PaymentDialog
 from printcost.core import saleslog
 from printcost.core import poster
 from printcost.core import idphoto
@@ -1668,7 +1669,7 @@ class CalculateTab(QWidget):
         receipt_data = self._receipt_data(result, paper)
         self._receipt = receipt_data
         actions.addWidget(self._action_button(
-            "View Receipt", "receipt", lambda: ReceiptDialog(receipt_data, self).exec()), 1)
+            "View Receipt", "receipt", self._view_receipt), 1)
         summary_layout.addLayout(actions)
 
         self.results_layout.addWidget(summary_card)
@@ -1773,15 +1774,41 @@ class CalculateTab(QWidget):
             "result": result,
         }
 
-    def _log_sale(self):
+    def _log_sale(self, data):
         result = getattr(self, "_result", None)
         if result is None or getattr(self, "_logged_result", None) is result:
             return
         try:
-            saleslog.log_sale(self._receipt)
+            saleslog.log_sale(data)
             self._logged_result = result
         except Exception:
-            pass  # the log must never stop a print
+            pass
+
+    def _apply_discount_choice(self, discount):
+        self.manual_discount = discount
+        self._apply_discounts(self._result)
+        result = self._result
+        return result["gross"], result["discount_amount"], result["total"]
+
+    def _view_receipt(self):
+        result, paper = self._result, self._result_paper
+        paid = getattr(self, "_paid_receipt", None)
+        if paid is not None and getattr(self, "_logged_result", None) is result:
+            ReceiptDialog(paid, self).exec()
+            return
+        before = self.manual_discount
+        dialog = PaymentDialog(self._apply_discount_choice, self.settings.get("discounts", []), before, self)
+        accepted = dialog.exec()
+        if self.manual_discount != before:
+            self._clear_results()
+            self._render_results(result, paper, self._result_approx, notify=False)
+        if not accepted:
+            return
+        data = self._receipt_data(result, paper)
+        data["paid"], data["change"] = dialog.paid, dialog.change
+        self._paid_receipt = data
+        self._log_sale(data)
+        ReceiptDialog(data, self).exec()
 
     def _on_print_clicked(self):
         if not self.resolved_pdf_path:
@@ -1790,7 +1817,6 @@ class CalculateTab(QWidget):
         if self._selected_plan() != getattr(self, "print_pages", None):
             notice(self, "warn", "Pages changed", "Pages changed. Press Calculate again, then print.")
             return
-        self._log_sale()
         names = [os.path.basename(p) for p in self.sources]
         job_name = names[0] if len(names) == 1 else f"{len(names)} files"
         if self.layout_mode != "normal":

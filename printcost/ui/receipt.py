@@ -205,6 +205,9 @@ def _draw(page, d):
     rule(dashed=False)
 
     row("TOTAL", f"{r['total']:.2f}", size=13, font="hebo", label_color=INK)
+    if d.get("paid") is not None:
+        row("Cash", f"{d['paid']:.2f}", label_color=INK)
+        row("Change", f"{d.get('change', 0):.2f}", font="hebo", label_color=INK)
     y += 4
     rule()
     center("Thank you!", 10, "hebo", gap=1.6)
