@@ -1,84 +1,78 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, QComboBox, QProgressBar,
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QFrame, QPushButton, QComboBox, QButtonGroup,
     QScrollArea, QTableWidget, QTableWidgetItem, QHeaderView, QMessageBox,
     QDialog, QDialogButtonBox, QFormLayout, QDoubleSpinBox, QLineEdit,
 )
 
 from printcost.core import saleslog
+from printcost.ui.charts import Donut, HBars, Sparkline, StackedBars
 from printcost.ui.receipt import ReceiptDialog, receipt_number
+from printcost.ui.style import BORDER, MUTED, PRIMARY, TEXT, YELLOW
 
 MONTHS_SHOWN = 36
 PERIODS = ["This month", "Last month", "Last 12 months", "All time"]
+POSITIVE = "#15803d"
 NEGATIVE = "#b91c1c"
+BALANCE = "#0891b2"
+SPENT = "#cbd5e1"
+SERIES = {
+    "paper": ("Paper", "#00aeef"),
+    "ink": ("Ink", "#ec008c"),
+    "markup": ("Percentages", YELLOW),
+    "fee": ("Flat fees", "#0e7490"),
+    "other": ("Other", "#94a3b8"),
+}
+SEG_QSS = (
+    f"QFrame#seg {{ background: white; border: 1px solid {BORDER}; border-radius: 10px; }}"
+    f"QPushButton#segBtn {{ background: transparent; border: none; border-radius: 8px; padding: 6px 14px;"
+    f" color: {MUTED}; font-weight: 600; }}"
+    f"QPushButton#segBtn:hover {{ background: #f1f5f9; color: {TEXT}; }}"
+    f"QPushButton#segBtn:checked {{ background: {PRIMARY}; color: white; }}"
+)
+
+
+def _shift(y, m, n):
+    t = y * 12 + (m - 1) + n
+    return t // 12, t % 12 + 1
+
+
+def _key(y, m):
+    return f"{y:04d}-{m:02d}"
 
 
 def _card():
     frame = QFrame()
     frame.setObjectName("card")
     lay = QVBoxLayout(frame)
-    lay.setContentsMargins(14, 14, 14, 14)
-    lay.setSpacing(6)
+    lay.setContentsMargins(16, 14, 16, 14)
+    lay.setSpacing(8)
     return frame, lay
 
 
-def _stat(title, text, sub="", big=False):
-    frame = QFrame()
-    frame.setObjectName("card")
-    lay = QVBoxLayout(frame)
-    lay.setContentsMargins(14, 12, 14, 12)
-    lay.setSpacing(2)
+def _heading(title, sub=""):
+    box = QVBoxLayout()
+    box.setSpacing(1)
     t = QLabel(title)
-    t.setObjectName("muted")
-    v = QLabel(text)
-    v.setObjectName("total")
-    if big:
-        v.setStyleSheet("font-size: 28px;")
-    lay.addWidget(t)
-    lay.addWidget(v)
-    s = QLabel(sub or " ")
-    s.setObjectName("muted")
-    s.setWordWrap(True)
-    lay.addWidget(s)
-    return frame
-
-
-def _bar_row(label, amount, share):
-    """One line of a breakdown: name, amount and share of revenue, with a bar under it."""
-    row = QWidget()
-    row.setObjectName("barRow")
-    row.setStyleSheet("QWidget#barRow { background: transparent; }")
-    lay = QVBoxLayout(row)
-    lay.setContentsMargins(0, 0, 0, 0)
-    lay.setSpacing(3)
-    top = QHBoxLayout()
-    top.addWidget(QLabel(label))
-    top.addStretch()
-    value = QLabel(f"{amount:,.2f}")
-    value.setStyleSheet("font-weight: 700;")
-    top.addWidget(value)
-    pct = QLabel(f"{share * 100:.0f}%")
-    pct.setObjectName("muted")
-    pct.setMinimumWidth(34)
-    pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-    top.addWidget(pct)
-    lay.addLayout(top)
-    bar = QProgressBar()
-    bar.setRange(0, 1000)
-    bar.setValue(int(max(0.0, min(1.0, share)) * 1000))
-    bar.setFixedHeight(8)
-    lay.addWidget(bar)
-    return row
+    t.setObjectName("cardHeader")
+    box.addWidget(t)
+    if sub:
+        s = QLabel(sub)
+        s.setObjectName("muted")
+        s.setWordWrap(True)
+        box.addWidget(s)
+    return box
 
 
 def _clear(layout):
     while layout.count():
         item = layout.takeAt(0)
         if item.widget():
-            item.widget().deleteLater()
+            item.widget().hide()
+            item.widget().setParent(None)
         elif item.layout():
             _clear(item.layout())
 
@@ -95,7 +89,6 @@ def _table(headers):
 
 
 def _fit_height(t, max_rows):
-    """Shrinks the table to its rows (at least one row high); past max_rows it scrolls."""
     rows = max(1, min(t.rowCount(), max_rows))
     t.setFixedHeight(t.horizontalHeader().sizeHint().height()
                      + rows * t.verticalHeader().defaultSectionSize() + 2 * t.frameWidth() + 2)
@@ -123,9 +116,55 @@ def _sum(rows):
     return t
 
 
-class SpendDialog(QDialog):
-    """Buy supplies: takes money out of one bank."""
+def _parts(t):
+    markup = sum(t["cats"].values())
+    other = t["total"] - t["paper"] - t["ink"] - markup - t["fee"]
+    return {"paper": t["paper"], "ink": t["ink"], "markup": markup, "fee": t["fee"],
+            "other": other if abs(other) >= 0.5 else 0.0}
 
+
+def _delta(cur, prev, label, note=True):
+    if prev is None:
+        return "", MUTED
+    if prev <= 0:
+        return (f"No sales {label}" if cur > 0 and note else ""), MUTED
+    pct = (cur - prev) / prev * 100
+    if pct >= 0.5:
+        return f"\u25b2 {pct:.0f}% vs {label}", POSITIVE
+    if pct <= -0.5:
+        return f"\u25bc {abs(pct):.0f}% vs {label}", NEGATIVE
+    return f"No change vs {label}", MUTED
+
+
+class KpiCard(QFrame):
+    def __init__(self, title, color, parent=None):
+        super().__init__(parent)
+        self.setObjectName("card")
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 12)
+        lay.setSpacing(4)
+        self.title = QLabel(title)
+        self.title.setObjectName("muted")
+        self.value = QLabel("0")
+        self.value.setStyleSheet(f"font-size: 26px; font-weight: 800; color: {TEXT};")
+        self.delta = QLabel(" ")
+        self.spark = Sparkline(color)
+        mid = QHBoxLayout()
+        mid.addWidget(self.value)
+        mid.addStretch()
+        mid.addWidget(self.spark, 0, Qt.AlignmentFlag.AlignBottom)
+        lay.addWidget(self.title)
+        lay.addLayout(mid)
+        lay.addWidget(self.delta)
+
+    def set(self, value, delta, color, series):
+        self.value.setText(value)
+        self.delta.setText(delta or " ")
+        self.delta.setStyleSheet(f"color: {color}; font-weight: 600; font-size: 12px;")
+        self.spark.set_values(series)
+
+
+class SpendDialog(QDialog):
     def __init__(self, banks, current_key, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Spend from bank")
@@ -162,97 +201,117 @@ class SalesTab(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self._recent = []
+        self._spends = []
+        self._banks = []
         self._months = {}
+        self._period_index = 0
+        self._bank_key = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         scroll = QScrollArea()
-        scroll.setWidgetResizable(True)  # the tab scrolls on small screens
+        scroll.setWidgetResizable(True)
         outer.addWidget(scroll)
         body = QWidget()
         scroll.setWidget(body)
         root = QVBoxLayout(body)
-        root.setContentsMargins(16, 16, 16, 16)
+        root.setContentsMargins(20, 18, 20, 20)
         root.setSpacing(14)
 
-        top = QHBoxLayout()
-        title = QLabel("Sales overview")
-        title.setObjectName("cardHeader")
-        top.addWidget(title)
-        top.addStretch()
-        self.period = QComboBox()
-        self.period.addItems(PERIODS)
-        self.period.currentIndexChanged.connect(self._fill_cards)
-        top.addWidget(self.period)
-        root.addLayout(top)
-        note = QLabel("What customers paid, split by the percentages in Settings (after discounts). "
-                      "Electricity, labor and the rest are your markup shares, not your real bills.")
-        note.setObjectName("muted")
-        note.setWordWrap(True)
-        root.addWidget(note)
-        self.cards = QVBoxLayout()
-        self.cards.setSpacing(10)
-        root.addLayout(self.cards)
+        root.addLayout(self._build_header())
+
+        kpis = QHBoxLayout()
+        kpis.setSpacing(12)
+        self.kpi_revenue = KpiCard("Revenue", "#0891b2")
+        self.kpi_jobs = KpiCard("Jobs", "#ec008c")
+        self.kpi_avg = KpiCard("Average per job", "#d4a300")
+        self.kpi_discount = KpiCard("Discounts given", "#64748b")
+        for card in (self.kpi_revenue, self.kpi_jobs, self.kpi_avg, self.kpi_discount):
+            kpis.addWidget(card, 1)
+        root.addLayout(kpis)
+
+        chart_card, cl = _card()
+        cl.addLayout(_heading("Revenue by month", "Last 12 months, by where the money comes from"))
+        self.bars = StackedBars()
+        cl.addWidget(self.bars)
+        root.addWidget(chart_card)
+
+        split = QHBoxLayout()
+        split.setSpacing(12)
+        mix_card, ml = _card()
+        ml.addLayout(_heading("Where the money comes from", "Share of revenue in the selected period"))
+        mix_row = QHBoxLayout()
+        mix_row.setSpacing(14)
+        self.donut = Donut()
+        mix_row.addWidget(self.donut)
+        self.legend = QVBoxLayout()
+        self.legend.setSpacing(8)
+        mix_row.addLayout(self.legend, 1)
+        ml.addLayout(mix_row)
+        ml.addStretch()
+        split.addWidget(mix_card, 1)
+
+        pct_card, pl = _card()
+        head = QHBoxLayout()
+        head.addLayout(_heading("Percentages", "By Settings percentage"))
+        head.addStretch()
+        self.pct_total = QLabel("0.00")
+        self.pct_total.setStyleSheet(f"font-size: 20px; font-weight: 800; color: {TEXT};")
+        head.addWidget(self.pct_total, 0, Qt.AlignmentFlag.AlignTop)
+        pl.addLayout(head)
+        self.pct_bars = HBars(label_width=104, row_height=34)
+        pl.addWidget(self.pct_bars)
+        pl.addStretch()
+        split.addWidget(pct_card, 1)
+        root.addLayout(split)
 
         bank_card, bk = _card()
         bank_head = QHBoxLayout()
-        bank_title = QLabel("Banks")
-        bank_title.setObjectName("cardHeader")
-        bank_head.addWidget(bank_title)
+        self.bank_heading = _heading("Banks", "")
+        bank_head.addLayout(self.bank_heading)
         bank_head.addStretch()
         spend_btn = QPushButton("Spend from bank")
         spend_btn.setObjectName("cta")
         spend_btn.clicked.connect(self._spend)
-        bank_head.addWidget(spend_btn)
+        bank_head.addWidget(spend_btn, 0, Qt.AlignmentFlag.AlignTop)
         bk.addLayout(bank_head)
         self.bank_sub = QLabel()
         self.bank_sub.setObjectName("muted")
         self.bank_sub.setWordWrap(True)
         bk.addWidget(self.bank_sub)
-        self.bank_table = _table(["Bank", "Earned", "Spent", "Balance"])
-        bk.addWidget(self.bank_table)
+        self.bank_bars = HBars(label_width=210, row_height=46, selectable=True)
+        self.bank_bars.clicked.connect(self._on_bank_clicked)
+        bk.addWidget(self.bank_bars)
         root.addWidget(bank_card)
 
         spend_card, sk = _card()
         spend_head = QHBoxLayout()
-        spend_title = QLabel("Spending history")
-        spend_title.setObjectName("cardHeader")
-        spend_head.addWidget(spend_title)
+        spend_head.addLayout(_heading("Spending history", "Remove one to put the money back"))
         spend_head.addStretch()
         self.remove_spend_btn = QPushButton("Remove selected")
         self.remove_spend_btn.setObjectName("cta")
         self.remove_spend_btn.setVisible(False)
         self.remove_spend_btn.clicked.connect(self._remove_spends)
-        spend_head.addWidget(self.remove_spend_btn)
+        spend_head.addWidget(self.remove_spend_btn, 0, Qt.AlignmentFlag.AlignTop)
         edit_spend_btn = QPushButton("Edit")
         edit_spend_btn.setObjectName("secondary")
         edit_spend_btn.setCheckable(True)
-        spend_head.addWidget(edit_spend_btn)
+        spend_head.addWidget(edit_spend_btn, 0, Qt.AlignmentFlag.AlignTop)
         sk.addLayout(spend_head)
-        spend_sub = QLabel("Money taken out of a bank. Remove one to put the money back.")
-        spend_sub.setObjectName("muted")
-        sk.addWidget(spend_sub)
         self.spend_table = _table(["Date", "Bank", "Note", "Amount"])
         sk.addWidget(self.spend_table)
         edit_spend_btn.toggled.connect(lambda on: self._set_edit(self.spend_table, self.remove_spend_btn, on))
         root.addWidget(spend_card)
 
-        month_card, ml = _card()
-        header = QLabel("Monthly sales")
-        header.setObjectName("cardHeader")
-        ml.addWidget(header)
+        month_card, mc = _card()
+        mc.addLayout(_heading("Monthly sales", "Kept for as long as you like"))
         self.month_table = _table(["Month", "Jobs", "Pages", "Revenue", "Paper", "Ink"])
-        ml.addWidget(self.month_table)
+        mc.addWidget(self.month_table)
         root.addWidget(month_card)
 
         recent_card, rl = _card()
-        header2 = QLabel("Recent receipts")
-        header2.setObjectName("cardHeader")
-        rl.addWidget(header2)
-        sub = QLabel(f"The last {saleslog.MAX_RECENT} printed jobs. Double-click one to open its receipt, or press Edit to remove some.")
-        sub.setObjectName("muted")
-        sub.setWordWrap(True)
-        rl.addWidget(sub)
+        rl.addLayout(_heading("Recent receipts", f"The last {saleslog.MAX_RECENT} printed jobs. "
+                              "Double-click one to open its receipt, or press Edit to remove some."))
         self.recent_table = _table(["When", "Receipt no.", "Job", "Total"])
         self.recent_table.cellDoubleClicked.connect(lambda row, _c: self._open(row))
         rl.addWidget(self.recent_table)
@@ -277,15 +336,190 @@ class SalesTab(QWidget):
 
         self.refresh()
 
-    # ---------------- data ----------------
+    def _build_header(self):
+        row = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(2)
+        title = QLabel("Sales overview")
+        title.setStyleSheet(f"font-size: 22px; font-weight: 800; color: {TEXT};")
+        self.period_text = QLabel()
+        self.period_text.setObjectName("muted")
+        left.addWidget(title)
+        left.addWidget(self.period_text)
+        row.addLayout(left)
+        row.addStretch()
+        seg = QFrame()
+        seg.setObjectName("seg")
+        seg.setStyleSheet(SEG_QSS)
+        sl = QHBoxLayout(seg)
+        sl.setContentsMargins(3, 3, 3, 3)
+        sl.setSpacing(2)
+        self.seg_group = QButtonGroup(self)
+        self.seg_group.setExclusive(True)
+        for i, name in enumerate(PERIODS):
+            b = QPushButton(name)
+            b.setObjectName("segBtn")
+            b.setCheckable(True)
+            b.setChecked(i == 0)
+            self.seg_group.addButton(b, i)
+            sl.addWidget(b)
+        self.seg_group.idClicked.connect(self._set_period)
+        row.addWidget(seg, 0, Qt.AlignmentFlag.AlignTop)
+        return row
+
+    def _set_period(self, index):
+        self._period_index = index
+        self._fill_dashboard()
 
     def refresh(self):
         months = saleslog.months()
         self._months = dict(months)
-        self._fill_cards()
+        self._fill_dashboard()
         self._fill_banks()
         self._fill_spends()
+        self._fill_tables(months)
 
+    def _period(self):
+        today = date.today()
+        y, m = today.year, today.month
+        i = self._period_index
+        if i == 0:
+            return [_key(y, m)], [_key(*_shift(y, m, -1))], today.strftime("%B %Y"), "last month"
+        if i == 1:
+            ly, lm = _shift(y, m, -1)
+            return ([_key(ly, lm)], [_key(*_shift(ly, lm, -1))], date(ly, lm, 1).strftime("%B %Y"),
+                    "the month before")
+        if i == 2:
+            return ([_key(*_shift(y, m, -n)) for n in range(12)],
+                    [_key(*_shift(y, m, -n)) for n in range(12, 24)], "The last 12 months", "the 12 months before")
+        return list(self._months), None, "Everything so far", ""
+
+    def _series12(self):
+        today = date.today()
+        out = []
+        for n in range(11, -1, -1):
+            y, m = _shift(today.year, today.month, -n)
+            out.append(((y, m), _sum([self._months[_key(y, m)]] if _key(y, m) in self._months else [])))
+        return out
+
+    def _fill_dashboard(self):
+        keys, prev_keys, label, prev_label = self._period()
+        cur = _sum(self._months[k] for k in keys if k in self._months)
+        prev = _sum(self._months[k] for k in prev_keys if k in self._months) if prev_keys is not None else None
+        self.period_text.setText(label + (f"  \u00b7  compared with {prev_label}" if prev_label else ""))
+        series = self._series12()
+
+        def avg(t):
+            return t["total"] / t["jobs"] if t["jobs"] else 0.0
+
+        cur_avg, prev_avg = avg(cur), (avg(prev) if prev else None)
+        for card, value, note, cur_v, prev_v, values in (
+            (self.kpi_revenue, f"{cur['total']:,.2f}", True, cur["total"], prev["total"] if prev else None,
+             [t["total"] for _, t in series]),
+            (self.kpi_jobs, f"{cur['jobs']:,}", False, cur["jobs"], prev["jobs"] if prev else None,
+             [t["jobs"] for _, t in series]),
+            (self.kpi_avg, f"{cur_avg:,.2f}", False, cur_avg, prev_avg, [avg(t) for _, t in series]),
+        ):
+            delta, color = _delta(cur_v, prev_v, prev_label, note)
+            card.set(value, delta, color, values)
+        self.kpi_discount.set(f"{cur['discount']:,.2f}", "Already taken off revenue", MUTED,
+                              [t["discount"] for _, t in series])
+
+        bars = []
+        used = set()
+        for (y, m), t in series:
+            parts = _parts(t)
+            used |= {k for k, v in parts.items() if v > 0.004}
+            bars.append({
+                "label": date(y, m, 1).strftime("%b"),
+                "sub": str(y) if m == 1 or (y, m) == series[0][0] else "",
+                "title": date(y, m, 1).strftime("%B %Y"),
+                "total": max(0.0, t["total"]),
+                "parts": [(SERIES[k][0], SERIES[k][1], max(0.0, parts[k])) for k in SERIES],
+            })
+        self.bars.set_data(bars, [(SERIES[k][0], SERIES[k][1]) for k in SERIES if k in used])
+
+        parts = _parts(cur)
+        rev = cur["total"]
+        slices = sorted(((SERIES[k][0], SERIES[k][1], v) for k, v in parts.items() if v > 0.004),
+                        key=lambda s: -s[2])
+        self.donut.set_data(slices, "Revenue", f"{rev:,.0f}" if rev >= 100000 else f"{rev:,.2f}")
+        _clear(self.legend)
+        for name, color, value in slices:
+            row = QHBoxLayout()
+            row.setSpacing(8)
+            dot = QLabel()
+            dot.setFixedSize(10, 10)
+            dot.setStyleSheet(f"background: {color}; border-radius: 5px;")
+            row.addWidget(dot)
+            row.addWidget(QLabel(name), 1)
+            amount = QLabel(f"{value:,.2f}")
+            amount.setStyleSheet("font-weight: 700;")
+            row.addWidget(amount)
+            share = QLabel(f"{value / rev * 100:.0f}%" if rev > 0 else "")
+            share.setObjectName("muted")
+            share.setMinimumWidth(34)
+            share.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            row.addWidget(share)
+            self.legend.addLayout(row)
+        if not slices:
+            empty = QLabel("No sales in this period")
+            empty.setObjectName("muted")
+            self.legend.addWidget(empty)
+        self.legend.addStretch()
+
+        cats = sorted(((label, cur["cats"].get(key, 0.0)) for key, label in saleslog.CATEGORIES
+                       if abs(cur["cats"].get(key, 0.0)) >= 0.005), key=lambda c: -c[1])
+        biggest = max((v for _, v in cats), default=0.0)
+        self.pct_total.setText(f"{sum(cur['cats'].values()):,.2f}")
+        self.pct_bars.set_rows([
+            {"label": name, "segments": [(v / biggest if biggest > 0 else 0, SERIES["markup"][1])],
+             "value": f"{v:,.2f}", "note": f"{v / rev * 100:.0f}%" if rev > 0 else ""}
+            for name, v in cats
+        ])
+
+    def _fill_banks(self):
+        self._banks = saleslog.banks()
+        balance = sum(b[4] for b in self._banks)
+        self.bank_sub.setText("All time. Paper, ink and each percentage add to their bank with every sale, "
+                              f"and buying supplies takes money out.  Total in banks: {balance:,.2f}.  "
+                              "Click a bank, then Spend from bank.")
+        rows = []
+        for key, name, earned, spent, bal in self._banks:
+            if bal < -0.004:
+                segments, color = [(1.0, NEGATIVE)], NEGATIVE
+            elif earned > 0:
+                segments, color = [(bal / earned, BALANCE), (spent / earned, SPENT)], None
+            else:
+                segments, color = [], None
+            rows.append({"label": name, "sub": f"Earned {earned:,.2f}  \u00b7  Spent {spent:,.2f}",
+                         "segments": segments, "value": f"{bal:,.2f}", "value_color": color})
+        selected = next((i for i, b in enumerate(self._banks) if b[0] == self._bank_key), -1)
+        self.bank_bars.set_rows(rows, selected)
+
+    def _on_bank_clicked(self, index):
+        if 0 <= index < len(self._banks):
+            self._bank_key = self._banks[index][0]
+
+    def _fill_spends(self):
+        self._spends = saleslog.spends()
+        names = dict(saleslog.BANKS)
+        self.spend_table.setRowCount(len(self._spends))
+        for i, sp in enumerate(self._spends):
+            try:
+                when = datetime.fromisoformat(sp["ts"]).strftime("%b %d, %I:%M %p")
+            except (KeyError, ValueError):
+                when = sp.get("ts", "")
+            note = sp.get("note", "")
+            for col, text in enumerate((when, names.get(sp.get("bank"), sp.get("bank", "")), note,
+                                        f"{sp.get('amount', 0):,.2f}")):
+                item = _cell(text)
+                if col == 2:
+                    item.setToolTip(note)
+                self.spend_table.setItem(i, col, item)
+        _fit_height(self.spend_table, 8)
+
+    def _fill_tables(self, months):
         shown = months[:MONTHS_SHOWN]
         self.month_table.setRowCount(len(shown))
         for i, (key, v) in enumerate(shown):
@@ -314,128 +548,8 @@ class SalesTab(QWidget):
                 self.recent_table.setItem(i, col, item)
         _fit_height(self.recent_table, 10)
 
-    def _period_keys(self):
-        today = date.today()
-        this = today.strftime("%Y-%m")
-        i = self.period.currentIndex()
-        if i == 0:
-            return [this]
-        if i == 1:
-            return [(today.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")]
-        if i == 2:
-            y, m = today.year - 1, today.month + 1  # the last 12 months, this one included
-            if m == 13:
-                y, m = today.year, 1
-            return [k for k in self._months if k >= f"{y:04d}-{m:02d}"]
-        return list(self._months)
-
-    def _fill_cards(self):
-        t = _sum(self._months[k] for k in self._period_keys() if k in self._months)
-        rev, jobs = t["total"], t["jobs"]
-
-        def share(v):
-            return v / rev if rev > 0 else 0.0
-
-        markup = sum(t["cats"].values())
-        other = rev - t["ink"] - t["paper"] - t["fee"] - markup
-
-        _clear(self.cards)
-
-        kpis = QHBoxLayout()
-        kpis.setSpacing(10)
-        kpis.addWidget(_stat("Revenue", f"{rev:,.2f}", f"{jobs} job(s)  ·  {t['pages']:,} page(s)", big=True), 2)
-        kpis.addWidget(_stat("Average per job", f"{rev / jobs:,.2f}" if jobs else "0.00", "revenue ÷ jobs"), 1)
-        kpis.addWidget(_stat("Discounts given", f"{t['discount']:,.2f}", "already taken off revenue"), 1)
-        self.cards.addLayout(kpis)
-
-        split = QHBoxLayout()
-        split.setSpacing(10)
-
-        src_card, sl = _card()
-        h = QLabel("Where the money comes from")
-        h.setObjectName("cardHeader")
-        sl.addWidget(h)
-        sub = QLabel("Share of revenue, after discounts")
-        sub.setObjectName("muted")
-        sl.addWidget(sub)
-        sl.addSpacing(4)
-        sources = [("Paper", t["paper"]), ("Ink", t["ink"]), ("All percentages", markup)]
-        if t["fee"]:
-            sources.append(("Poster / ID flat fees", t["fee"]))
-        if abs(other) >= 0.5:
-            sources.append(("Other / not itemized", other))
-        for label, v in sources:
-            sl.addWidget(_bar_row(label, v, share(v)))
-        sl.addStretch()
-        split.addWidget(src_card, 1)
-
-        pct_card, pl = _card()
-        head = QHBoxLayout()
-        h2 = QLabel("Percentages")
-        h2.setObjectName("cardHeader")
-        head.addWidget(h2)
-        head.addStretch()
-        total_lbl = QLabel(f"{markup:,.2f}")
-        total_lbl.setObjectName("total")
-        head.addWidget(total_lbl)
-        pl.addLayout(head)
-        sub2 = QLabel("Total earned from the Settings percentages")
-        sub2.setObjectName("muted")
-        pl.addWidget(sub2)
-        pl.addSpacing(4)
-        shown = False
-        for key, label in saleslog.CATEGORIES:
-            v = t["cats"].get(key, 0.0)
-            if abs(v) >= 0.005:
-                pl.addWidget(_bar_row(label, v, share(v)))
-                shown = True
-        if not shown:
-            empty = QLabel("Nothing yet")
-            empty.setObjectName("muted")
-            pl.addWidget(empty)
-        pl.addStretch()
-        split.addWidget(pct_card, 1)
-
-        self.cards.addLayout(split)
-
-    def _fill_banks(self):
-        self._banks = saleslog.banks()
-        earned = sum(b[2] for b in self._banks)
-        spent = sum(b[3] for b in self._banks)
-        balance = sum(b[4] for b in self._banks)
-        self.bank_sub.setText("All time. Paper, ink and each percentage add to their bank with every sale; "
-                              f"buying supplies takes money out.  Total in banks: {balance:,.2f}")
-        rows = [(b[1], b[2], b[3], b[4], False) for b in self._banks] + [("Total", earned, spent, balance, True)]
-        self.bank_table.setRowCount(len(rows))
-        for i, (label, e, sp, bal, bold) in enumerate(rows):
-            self.bank_table.setItem(i, 0, _cell(label, bold=bold))
-            self.bank_table.setItem(i, 1, _cell(f"{e:,.2f}", bold=bold))
-            self.bank_table.setItem(i, 2, _cell(f"{sp:,.2f}", bold=bold))
-            self.bank_table.setItem(i, 3, _cell(f"{bal:,.2f}", NEGATIVE if bal < -0.004 else None, bold=True))
-        _fit_height(self.bank_table, len(rows))
-
-    def _fill_spends(self):
-        self._spends = saleslog.spends()
-        names = dict(saleslog.BANKS)
-        self.spend_table.setRowCount(len(self._spends))
-        for i, sp in enumerate(self._spends):
-            try:
-                when = datetime.fromisoformat(sp["ts"]).strftime("%b %d, %I:%M %p")
-            except (KeyError, ValueError):
-                when = sp.get("ts", "")
-            note = sp.get("note", "")
-            for col, text in enumerate((when, names.get(sp.get("bank"), sp.get("bank", "")), note,
-                                        f"{sp.get('amount', 0):,.2f}")):
-                item = _cell(text)
-                if col == 2:
-                    item.setToolTip(note)
-                self.spend_table.setItem(i, col, item)
-        _fit_height(self.spend_table, 8)
-
     def _spend(self):
-        row = self.bank_table.currentRow()
-        key = self._banks[row][0] if 0 <= row < len(self._banks) else None
-        dlg = SpendDialog(self._banks, key, self)
+        dlg = SpendDialog(self._banks, self._bank_key, self)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
         key, amount, note = dlg.values()
@@ -493,7 +607,7 @@ class SalesTab(QWidget):
             return
         entry = self._recent[row]
         data = dict(entry["receipt"])
-        try:  # same date and number as the receipt the customer got (older entries fall back to the log time)
+        try:
             data["when"] = datetime.fromisoformat(data.get("when") or entry["ts"])
             ReceiptDialog(data, self).exec()
         except Exception:
