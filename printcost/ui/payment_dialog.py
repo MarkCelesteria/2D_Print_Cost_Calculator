@@ -1,5 +1,6 @@
-from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QComboBox, QDoubleSpinBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
+from PyQt6.QtCore import QLocale, Qt
+from PyQt6.QtGui import QDoubleValidator
+from PyQt6.QtWidgets import QComboBox, QHBoxLayout, QLabel, QLineEdit, QPushButton, QVBoxLayout
 
 from printcost.ui.modal import ModalDialog
 from printcost.ui.style import MAGENTA_DARK, MUTED, TEXT
@@ -61,15 +62,18 @@ class PaymentDialog(ModalDialog):
         row.addStretch()
         exact = QPushButton("Exact")
         exact.setObjectName("secondary")
-        exact.clicked.connect(lambda: self.paid_input.setValue(self.total))
+        exact.clicked.connect(lambda: self.paid_input.setText(f"{self.total:.2f}"))
         row.addWidget(exact)
-        self.paid_input = QDoubleSpinBox()
-        self.paid_input.setRange(0.0, 10_000_000)
-        self.paid_input.setDecimals(2)
+        self.paid_input = QLineEdit()
+        self.paid_input.setPlaceholderText("0.00")
+        validator = QDoubleValidator(0.0, 10_000_000.0, 2, self.paid_input)
+        validator.setNotation(QDoubleValidator.Notation.StandardNotation)
+        validator.setLocale(QLocale("C"))
+        self.paid_input.setValidator(validator)
         self.paid_input.setMinimumWidth(150)
         self.paid_input.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.paid_input.setStyleSheet("font-size: 20px; font-weight: 700;")
-        self.paid_input.valueChanged.connect(self._update_change)
+        self.paid_input.textChanged.connect(self._update_change)
         row.addWidget(self.paid_input)
         layout.addLayout(row)
 
@@ -98,7 +102,6 @@ class PaymentDialog(ModalDialog):
 
         self._refresh()
         self.paid_input.setFocus()
-        self.paid_input.selectAll()
 
     def _discount_changed(self, index):
         self.discount = dict(self._discounts[index - 1]) if index else None
@@ -112,8 +115,14 @@ class PaymentDialog(ModalDialog):
         self.total_value.setText(f"{total:,.2f}")
         self._update_change()
 
+    def _paid(self):
+        try:
+            return float(self.paid_input.text().replace(",", "") or 0)
+        except ValueError:
+            return 0.0
+
     def _update_change(self, *_):
-        diff = self.paid_input.value() - self.total
+        diff = self._paid() - self.total
         if diff >= -0.005:
             self.change_label.setText("Change")
             self.change_value.setText(f"{max(diff, 0):,.2f}")
@@ -126,6 +135,6 @@ class PaymentDialog(ModalDialog):
             self.confirm.setEnabled(False)
 
     def _confirm(self):
-        self.paid = self.paid_input.value()
+        self.paid = self._paid()
         self.change = round(max(self.paid - self.total, 0.0), 2)
         self.accept()

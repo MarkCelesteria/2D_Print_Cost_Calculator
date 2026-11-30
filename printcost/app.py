@@ -12,6 +12,7 @@ from PyQt6.QtCore import Qt, QTimer, QUrl, QRectF
 from printcost.ui.style import QSS, TEXT, MUTED, BORDER, CMYK_COLORS, CmykBar
 from printcost.ui.download_dialog import DownloadDialog
 from printcost.ui import popups
+from printcost.ui.numeric_focus import NumericFocus
 
 popups.install()
 
@@ -353,6 +354,7 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
+    app.installEventFilter(NumericFocus(app))
 
     args = sys.argv[1:]
     start_minimized = "--minimized" in args
