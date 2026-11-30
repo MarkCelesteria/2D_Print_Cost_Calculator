@@ -1,7 +1,8 @@
 from PyQt6.QtWidgets import (
     QWidget, QLabel, QPushButton, QVBoxLayout, QHBoxLayout, QGridLayout,
     QFrame, QLineEdit, QMessageBox, QTableWidget, QTableWidgetItem,
-    QHeaderView, QDialog, QDialogButtonBox, QFormLayout, QScrollArea, QCheckBox, QTextEdit, QComboBox
+    QHeaderView, QDialog, QDialogButtonBox, QFormLayout, QScrollArea, 
+    QCheckBox, QTextEdit, QComboBox, QFileDialog
 )
 from PyQt6.QtCore import Qt, QRectF, QSize, QVariantAnimation
 from PyQt6.QtGui import QPainter, QColor, QPen
@@ -16,6 +17,7 @@ from printcost.ui.style import PRIMARY, TEXT, CARD_BG, BORDER, YELLOW, YELLOW_DA
 from printcost.ui.help import with_help
 from printcost.ui.notes import notice
 from printcost.ui.modal import ModalDialog
+from printcost.ui import branding
 
 QUALITY_LABELS = [("draft", "Draft"), ("standard", "Standard"), ("high", "High")]
 
@@ -376,12 +378,31 @@ class SettingsTab(QWidget):
         gen_layout.addWidget(gen_header)
 
         name_row = QHBoxLayout()
-        name_row.addWidget(QLabel("Receipt name"))
+        name_row.addWidget(QLabel("Store name"))
         self.shop_input = QLineEdit(self.settings.get("shop_name", "Print Cost Calculator"))
         self.shop_input.setPlaceholderText("Name shown at the top of receipts")
         self.shop_input.setMaxLength(40)
         name_row.addWidget(self.shop_input, 1)
         gen_layout.addLayout(name_row)
+
+        logo_row = QHBoxLayout()
+        logo_row.addWidget(QLabel("Logo"))
+        self._logo_b64 = self.settings.get("logo", "")
+        self.logo_preview = QLabel()
+        self.logo_preview.setFixedSize(48, 48)
+        self.logo_preview.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.logo_preview.setStyleSheet(f"background: white; border: 1px solid {BORDER}; border-radius: 8px;")
+        logo_row.addWidget(self.logo_preview)
+        pick_btn = QPushButton("Choose image…")
+        pick_btn.setObjectName("secondary")
+        pick_btn.clicked.connect(self._pick_logo)
+        self.logo_clear = QPushButton("Remove")
+        self.logo_clear.clicked.connect(self._clear_logo)
+        logo_row.addWidget(pick_btn)
+        logo_row.addWidget(self.logo_clear)
+        logo_row.addStretch()
+        gen_layout.addLayout(logo_row)
+        self._show_logo()
 
         self.permit_box = ToggleSwitch("I have a business permit / BIR registration")
         self.permit_box.setChecked(bool(self.settings.get("has_permit")))
@@ -688,6 +709,34 @@ class SettingsTab(QWidget):
     def _set_dirty(self, on):
         self.save_btn.set_dirty(on)
 
+    def _show_logo(self):
+        pm = branding.pixmap_from(self._logo_b64)
+        if pm is not None:
+            self.logo_preview.setPixmap(pm.scaled(40, 40, Qt.AspectRatioMode.KeepAspectRatio,
+                                                  Qt.TransformationMode.SmoothTransformation))
+        else:
+            self.logo_preview.clear()
+            self.logo_preview.setText("None")
+        self.logo_clear.setEnabled(pm is not None)
+
+    def _pick_logo(self):
+        path, _ = QFileDialog.getOpenFileName(self, "Choose your logo", "",
+                                              "Images (*.png *.jpg *.jpeg *.webp *.bmp)")
+        if not path:
+            return
+        try:
+            self._logo_b64 = branding.encode_logo(path)
+        except Exception as e:
+            QMessageBox.warning(self, "Couldn't use that image", str(e))
+            return
+        self._show_logo()
+        self._set_dirty(True)
+
+    def _clear_logo(self):
+        self._logo_b64 = ""
+        self._show_logo()
+        self._set_dirty(True)
+
     def _toggle_permit(self, on):
         if on and not PermitRulesDialog(self).exec():
             self.permit_box.blockSignals(True)
@@ -851,6 +900,7 @@ class SettingsTab(QWidget):
             if key not in keep:
                 self.settings[key] = value
 
+        self.settings["logo"] = ""
         pricing.save_settings(self.settings)
         self.on_save()
 
@@ -871,6 +921,8 @@ class SettingsTab(QWidget):
         for key, field in self.quality_inputs.items():
             field.setText(str(self.settings["quality_multipliers"][key]))
         self.shop_input.setText(self.settings["shop_name"])
+        self._logo_b64 = ""
+        self._show_logo()
         self.permit_box.blockSignals(True)
         self.permit_box.setChecked(False)
         self.permit_box.blockSignals(False)
@@ -924,6 +976,7 @@ class SettingsTab(QWidget):
             return
         self.settings["has_permit"] = self.permit_box.isChecked()
         self.settings["tin"] = tin
+        self.settings["logo"] = self._logo_b64
         pricing.save_settings(self.settings)
         self._set_dirty(False)
         self.on_save()

@@ -13,6 +13,7 @@ from printcost.ui.style import QSS, TEXT, MUTED, BORDER, CMYK_COLORS, CmykBar
 from printcost.ui.download_dialog import DownloadDialog
 from printcost.ui import popups
 from printcost.ui.numeric_focus import NumericFocus
+from printcost.ui import branding
 
 popups.install()
 
@@ -111,6 +112,7 @@ class MainWindow(QMainWindow):
 
     def _on_settings_saved(self):
         self.calc_tab.refresh_settings(self.settings)
+        branding.apply(self.settings)
 
     def _maybe_ask_autostart(self):
         if self.settings.get("asked_about_autostart") or autostart.is_autostart_enabled():

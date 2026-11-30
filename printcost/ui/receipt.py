@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import (
 
 from printcost.core.analyzer import format_page_ranges, format_page_plan, group_copies, has_copies
 from printcost.ui.modal import ModalDialog
+from printcost.ui import branding
 
 W, M = 288, 20
 INK = (0, 0, 0)
@@ -91,13 +92,23 @@ def _draw(page, d):
         page.draw_line((M, y), (W - M, y), color=MUTED, width=0.6, dashes="[2 2] 0" if dashed else None)
         y += 13
 
-    # logo: the four ink dots
-    s, gap = 14, 3
-    x0 = (W - (2 * s + gap)) / 2
-    for i, col in enumerate(LOGO):
-        c = (x0 + (i % 2) * (s + gap) + s / 2, y + (i // 2) * (s + gap) + s / 2)
-        page.draw_circle(c, s / 2, color=None, fill=col)
-    y += 2 * s + gap + 16
+    logo = branding.current()
+    try:
+        pix = fitz.Pixmap(logo) if logo else None
+    except Exception:
+        pix = None
+    if pix is not None:
+        k = min(120 / pix.width, 56 / pix.height)
+        lw, lh = pix.width * k, pix.height * k
+        page.insert_image(fitz.Rect((W - lw) / 2, y, (W + lw) / 2, y + lh), stream=logo)
+        y += lh + 14
+    else:
+        s, gap = 14, 3
+        x0 = (W - (2 * s + gap)) / 2
+        for i, col in enumerate(LOGO):
+            c = (x0 + (i % 2) * (s + gap) + s / 2, y + (i // 2) * (s + gap) + s / 2)
+            page.draw_circle(c, s / 2, color=None, fill=col)
+        y += 2 * s + gap + 16
 
     center(d["shop"], 13, "hebo", gap=1.4)
     tin = d.get("tin")

@@ -3,11 +3,11 @@ import json
 from PyQt6.QtWidgets import (
     QDialog, QScrollArea, QWidget, QVBoxLayout, QLabel, QPushButton, QHBoxLayout,
     QStackedWidget, QProgressBar, QFileDialog, QMessageBox, QMenu, QApplication, QGridLayout, QComboBox,
-    QLineEdit, QAbstractSpinBox
+    QLineEdit, QAbstractSpinBox, QToolButton
 )
 from PyQt6.QtCore import (
-    Qt, QThread, pyqtSignal, QTimer, QEvent, QRectF, QPointF, QPoint, QSize, QEasingCurve, QVariantAnimation,
-    QCoreApplication, QMimeData, QBuffer, QIODevice
+    Qt, QThread, pyqtSignal, QTimer, QEvent, QRect, QRectF, QPointF, QPoint, QSize, QEasingCurve, QVariantAnimation,
+    QCoreApplication, QMimeData, QBuffer, QIODevice, QObject
 )
 from PyQt6.QtGui import QPainter, QColor, QFont, QPixmap, QPen, QPainterPath, QDrag, QCursor, QImage, QShortcut, QKeySequence, QKeyEvent
 
@@ -21,6 +21,7 @@ from printcost.ui.preview_widget import pil_to_qpixmap
 from printcost.ui.style import PREVIEW_BG, MUTED, PRIMARY, BORDER, ACCENT_LINE, MAGENTA, ElidedLabel
 
 STRIP_PAGE_SIZE = (700, 900)   # page size at 100% zoom
+PAGE_GAP = 28
 ZOOM_MIN = 0.5
 ZOOM_STEP = 1.25          # buttons / keyboard
 WHEEL_SENSITIVITY = 1.0015  # per wheel unit: one mouse notch (120) is about x1.2, touchpads zoom smoothly
@@ -836,6 +837,71 @@ class Ruler(QWidget):
         p.end()
 
 
+class PageControls(QObject):
+    SIDE = 24
+    GAP = 4
+    BAR = 22
+
+    def __init__(self, lbl, on_delete, on_add, active, can_delete):
+        super().__init__(lbl)
+        self.lbl = lbl
+        self.active = active
+        self.can_delete = can_delete
+        self._on_delete = on_delete
+        self._on_add = on_add
+        self.delete_btn = self.add_btn = None
+        lbl.installEventFilter(self)
+
+    def _make(self, host, text, tip, slot, hover):
+        b = QToolButton(host)
+        b.setText(text)
+        b.setToolTip(tip)
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.setStyleSheet(
+            f"QToolButton{{background:{BORDER};color:{MUTED};border:none;border-radius:6px;"
+            "font-size:15px;font-weight:700;padding:0;}"
+            f"QToolButton:hover{{background:{hover};color:white;}}")
+        lbl = self.lbl
+        b.clicked.connect(lambda checked=False: slot(lbl.index))
+        b.installEventFilter(self)
+        b.hide()
+        return b
+
+    def eventFilter(self, obj, e):
+        if e.type() in (QEvent.Type.Enter, QEvent.Type.Leave, QEvent.Type.Resize,
+                        QEvent.Type.Move, QEvent.Type.Show, QEvent.Type.Hide):
+            QTimer.singleShot(0, self._sync)
+        return False
+
+    def _sync(self):
+        try:
+            lbl = self.lbl
+            host = lbl.parentWidget()
+            if host is None:
+                return
+            if self.delete_btn is None:
+                self.delete_btn = self._make(host, "✕", "Delete this page", self._on_delete, "#dc2626")
+                self.add_btn = self._make(host, "+", "Add a blank page after this one", self._on_add, PRIMARY)
+                btns = (self.delete_btn, self.add_btn)
+
+                def drop(*_):
+                    for b in btns:
+                        try:
+                            b.deleteLater()
+                        except RuntimeError:
+                            pass
+                lbl.destroyed.connect(drop)
+            x, y, w, h = lbl.x(), lbl.y(), lbl.width(), lbl.height()
+            self.delete_btn.setGeometry(x + w + self.GAP, y, self.SIDE, h)
+            self.add_btn.setGeometry(x, y + h + 3, w, self.BAR)
+            zone = QRect(x, y, w + self.GAP + self.SIDE, h + 3 + self.BAR)
+            over = self.active() and lbl.isVisible() and zone.contains(host.mapFromGlobal(QCursor.pos()))
+            self.delete_btn.setVisible(bool(over and self.can_delete()))
+            self.add_btn.setVisible(bool(over))
+        except RuntimeError:
+            pass
+
+
 class FullPreviewDialog(QDialog):
     def __init__(self, pdf_path, page_count, parent=None, mode="color", included=None, fit_paper=None,
                  original_path=None, doc_name="document", paper_sizes=None):
@@ -1014,7 +1080,8 @@ class FullPreviewDialog(QDialog):
         container = QWidget()
         container.setObjectName("stripContainer")
         strip_layout = QVBoxLayout(container)
-        strip_layout.setSpacing(16)
+        strip_layout.setSpacing(PAGE_GAP)
+        strip_layout.setContentsMargins(36, 12, 36, 32)
         strip_layout.setAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
 
         self.strip_layout = strip_layout
@@ -1144,7 +1211,7 @@ class FullPreviewDialog(QDialog):
         best, best_d = 0, None
         for i, lbl in enumerate(self.page_labels):
             top, bottom = lbl.y(), lbl.y() + lbl.height()
-            if top <= y < bottom + 16:  # include the gap below the page
+            if top <= y < bottom + PAGE_GAP:
                 return i, (y - top) / max(1, lbl.height())
             d = min(abs(y - top), abs(y - bottom))
             if best_d is None or d < best_d:
@@ -1646,6 +1713,8 @@ class FullPreviewDialog(QDialog):
         lbl.context_requested.connect(self._on_context)
         lbl.drag_started.connect(self._autoscroll.start)
         lbl.drag_finished.connect(self._autoscroll.stop)
+        PageControls(lbl, self._delete_page_at, self._add_page_after,
+                     lambda: self.edit_mode, lambda: self.page_count > 1)
         return lbl
 
     def _update_rulers(self):
@@ -1731,11 +1800,30 @@ class FullPreviewDialog(QDialog):
         QTimer.singleShot(0, lambda: self._scroll_to_page(focus))
 
     def _scroll_to_page(self, index):
-        if self.page_labels:  # the list may have been rebuilt since this was queued
+        if self.page_labels:
             self.scroll.ensureWidgetVisible(self.page_labels[min(index, len(self.page_labels) - 1)])
 
+    _forced_page = None
+
+    def _target_page(self):
+        return self._current_page() if self._forced_page is None else self._forced_page
+
+    def _delete_page_at(self, index):
+        self._forced_page = index
+        try:
+            self._delete_page()
+        finally:
+            self._forced_page = None
+
+    def _add_page_after(self, index):
+        self._forced_page = index
+        try:
+            self._add_page("after")
+        finally:
+            self._forced_page = None
+
     def _add_page(self, where):
-        page = self.page_count - 1 if where == "end" else self._current_page()
+        page = self.page_count - 1 if where == "end" else self._target_page()
         running = self._quiesce()
         try:
             self.editor.add_page(page)
@@ -1751,7 +1839,7 @@ class FullPreviewDialog(QDialog):
     def _delete_page(self):
         if self.page_count <= 1:
             return
-        page = self._current_page()
+        page = self._target_page()
         running = self._quiesce()
         try:
             self.editor.delete_page(page)
