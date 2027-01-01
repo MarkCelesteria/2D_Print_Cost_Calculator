@@ -1,5 +1,7 @@
 # Print Cost Calculator (PyQt6)
 
+[**Download the Windows installer**](https://markcelesteria.github.io/2D_Print_Cost_Calculator/) · [Release notes](https://github.com/MarkCelesteria/2D_Print_Cost_Calculator/releases/latest)
+
 Estimates the printing cost of a PDF, Word (.docx) file or image from how much
 of each ink color (Cyan, Magenta, Yellow, Black) the document actually uses,
 so an all-yellow page costs less than an all-green page. White space costs
@@ -205,8 +207,14 @@ in the app or imported from a file. Models are saved in `%APPDATA%\PrintCostCalc
 
 ## Turning it into a real double-clickable app
 
-See `docs/BUILD_EXE.md`: packages this into a single `.exe` with PyInstaller. The installer is released on GitHub
-as `PrintCostCalculator-Setup.exe`, which is what the updater downloads.
+The Windows installer is built with PyInstaller and Inno Setup using `tools/build.bat`. Close the running
+app and save any earlier builds you need before starting. The build script replaces `build` and `dist`.
+
+Publish a stable GitHub release tagged with the app version (for example, `v2.1.0`) and attach
+`PrintCostCalculator-Setup.exe`. The updater and the [installer page](https://markcelesteria.github.io/2D_Print_Cost_Calculator/)
+use that same file. The **Windows installer page** workflow checks the latest stable download's size and
+SHA-256, then deploys the page through GitHub Pages. A failed check leaves the last deployment in place.
+To retry after replacing a release asset, open **Actions → Windows installer page → Run workflow** on main.
 
 ## Right-click "Calculate Print Cost" on any file
 

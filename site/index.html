@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Download Print Cost Calculator for Windows. Estimate ink and paper costs, prepare ID photos, and print receipts.">
+  <title>Download Print Cost Calculator for Windows</title>
+  <link rel="stylesheet" href="./site.css">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='9' fill='%230f1b2d'/%3E%3Ccircle cx='13' cy='13' r='6' fill='%2300aeef'/%3E%3Ccircle cx='27' cy='13' r='6' fill='%23ec008c'/%3E%3Ccircle cx='13' cy='27' r='6' fill='%23fff200'/%3E%3Ccircle cx='27' cy='27' r='6' fill='white'/%3E%3C/svg%3E">
+</head>
+<body>
+  <header>
+    <nav class="wrap" aria-label="Main">
+      <a class="brand" href="./"><span class="logo" aria-hidden="true"></span>Print Cost Calculator</a>
+      <a class="steps-link" href="#install">How to install</a>
+      <a class="release-link" href="{{REPO}}/releases/tag/{{TAG}}">Release notes</a>
+      <a class="github" href="{{REPO}}" aria-label="Source code on GitHub">
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56l-.02-2.15c-3.24.7-3.92-1.38-3.92-1.38-.53-1.36-1.3-1.72-1.3-1.72-1.06-.72.08-.7.08-.7 1.17.08 1.79 1.2 1.79 1.2 1.04 1.79 2.74 1.27 3.4.97.1-.75.4-1.27.73-1.56-2.59-.3-5.31-1.29-5.31-5.74 0-1.27.45-2.3 1.2-3.12-.12-.29-.52-1.47.11-3.08 0 0 .98-.31 3.2 1.19a11 11 0 0 1 5.83 0c2.22-1.5 3.2-1.19 3.2-1.19.63 1.61.23 2.79.11 3.08.75.82 1.2 1.85 1.2 3.12 0 4.47-2.73 5.44-5.33 5.73.42.36.8 1.07.8 2.16l-.02 3.19c0 .31.21.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>
+        <span>GitHub</span>
+      </a>
+    </nav>
+  </header>
+  <main>
+    <div class="hero wrap">
+      <div class="intro">
+        <a class="version" href="{{REPO}}/releases/tag/{{TAG}}"><i></i>Latest release <strong>{{TAG}}</strong></a>
+        <h1>Print Cost<br>Calculator</h1>
+        <p>Price print jobs using actual ink coverage, prepare ID photos, and put the whole order on one receipt.</p>
+        <a class="download" href="{{DOWNLOAD}}">
+          <svg width="21" height="21" viewBox="0 0 21 21" fill="currentColor" aria-hidden="true"><path d="M0 0h9.8v9.8H0zM11.2 0H21v9.8h-9.8zM0 11.2h9.8V21H0zm11.2 0H21V21h-9.8z"/></svg>
+          Download for Windows
+          <svg class="arrow" width="21" height="21" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3q0 2 2 2h12q2 0 2-2v-3"/></svg>
+        </a>
+        <div class="meta">64-bit Windows <b>·</b> {{SIZE}} <b>·</b> <a href="#verify">Verify file</a></div>
+      </div>
+      <img src="./printer.svg" width="580" height="490" alt="" fetchpriority="high">
+    </div>
+    <section id="install">
+      <div class="wrap">
+        <h2>How to install</h2>
+        <ol>
+          <li>
+            <h3>Open the installer</h3>
+            <p>Go to Downloads and double-click <strong>{{FILENAME}}</strong>.</p>
+          </li>
+          <li>
+            <h3>Choose your shortcuts</h3>
+            <p>Follow the setup wizard. Choose a desktop shortcut or add the calculator to the right-click menu.</p>
+          </li>
+          <li>
+            <h3>Set your prices</h3>
+            <p>Select <strong>Finish</strong> to open the app. Go to <strong>Settings</strong> and enter your paper and ink prices before your first quote.</p>
+          </li>
+        </ol>
+        <p class="upgrade"><strong>Updating?</strong> Finish any held orders first. Run the installer in the same folder to keep your setup. Your saved prices and sales stay on this PC.</p>
+        <details id="verify">
+          <summary>Verify your download <span>SHA-256</span></summary>
+          <p>In your Downloads folder, right-click an empty area and choose <strong>Open in Terminal</strong>. In PowerShell, run the command below and compare the result with the checksum.</p>
+          <code>Get-FileHash .\{{FILENAME}} -Algorithm SHA256 | Select-Object -ExpandProperty Hash</code>
+          <h3>Expected checksum</h3>
+          <code>{{SHA256}}</code>
+          <p>Uppercase and lowercase letters are equivalent. If the values differ, discard the file and <a href="{{REPO}}/releases/tag/{{TAG}}">download it again from GitHub</a>.</p>
+          <a href="./{{FILENAME}}.sha256" download>Save checksum file</a>
+        </details>
+      </div>
+    </section>
+  </main>
+  <footer class="wrap">
+    <span>Print Cost Calculator <b>·</b> {{TAG}}</span>
+    <a href="{{REPO}}/releases">All releases</a>
+    <a href="{{REPO}}/issues">Report a problem</a>
+  </footer>
+  <script>
+    function showChecksum() {
+      if (location.hash === '#verify') document.getElementById('verify').open = true
+    }
+    document.querySelector('.meta a').addEventListener('click', () => { document.getElementById('verify').open = true })
+    window.addEventListener('hashchange', showChecksum)
+    showChecksum()
+  </script>
+</body>
+</html>
