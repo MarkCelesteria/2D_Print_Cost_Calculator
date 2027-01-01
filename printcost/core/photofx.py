@@ -31,29 +31,45 @@ def apply_lighting(arr, p, even_map=None):
     """even_map: log2-gain map from make_even_map() (any size); used when p["even"] is set."""
     if is_default_light(p):
         return arr
-    x = arr.astype(np.float32) / 255.0
     warm = p.get("warmth", 0) / 100.0
     gain = np.array(p.get("gain", (1.0, 1.0, 1.0)), dtype=np.float32) * np.array(
         [1 + 0.3 * warm, 1.0, 1 - 0.3 * warm], dtype=np.float32)
-    x = x * gain * (2.0 ** (p.get("exposure", 0) / 50.0))
+    exposure = 2.0 ** (p.get("exposure", 0) / 50.0)
+    contrast = 1 + 0.6 * p.get("contrast", 0) / 100.0
     bal = p.get("balance", 0)
+    ev = p.get("even", 0)
+    tone = p.get("shadows", 0) or p.get("highlights", 0)
+    if not tone and not bal and not ev:
+        # Independent channel adjustments need just 256 evaluations per channel.
+        x = np.arange(256, dtype=np.float32)[:, None] / 255.0 * gain * exposure
+        x = (x - 0.5) * contrast + 0.5
+        table = (np.clip(x, 0, 1) * 255 + 0.5).astype(np.uint8)
+        return np.asarray(Image.fromarray(arr).point(table.T.ravel().tolist()))
+    x = arr.astype(np.float32) / 255.0
+    x *= gain
+    x *= exposure
     if bal:
         # Left/right light correction: a smooth brightness ramp across the width. Positive = right side
         # brighter, left darker. It depends on relative position only, so preview and export match.
         ramp = 2.0 ** (bal / 100.0 * BALANCE_EV * np.linspace(-1.0, 1.0, x.shape[1], dtype=np.float32))
-        x = x * ramp[None, :, None]
-    ev = p.get("even", 0)
+        x *= ramp[None, :, None]
     if ev and even_map is not None:
         m = even_map if even_map.shape == x.shape[:2] else _resize_f(even_map, (x.shape[1], x.shape[0]))
         x = x * (2.0 ** (ev / 100.0 * m))[..., None]
         knee = np.where(x > 0.8, 0.8 + 0.2 * np.tanh((x - 0.8) / 0.2), x)    # soft ceiling: lifted skin must not blow out
         mix = np.clip(np.abs(m) * (abs(ev) / 100.0) / 0.03, 0.0, 1.0)[..., None]   # only where light was changed
         x = x + (knee - x) * mix
-    lum = np.clip(x @ LUMA, 0.0, 1.0)
-    lift = (p.get("shadows", 0) / 100.0) * 0.35 * (1 - lum) ** 2 + (p.get("highlights", 0) / 100.0) * 0.35 * lum ** 2
-    x = x + lift[..., None]
-    x = (x - 0.5) * (1 + 0.6 * p.get("contrast", 0) / 100.0) + 0.5
-    return (np.clip(x, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    if tone:
+        lum = np.clip(x @ LUMA, 0.0, 1.0)
+        lift = (p.get("shadows", 0) / 100.0) * 0.35 * (1 - lum) ** 2 + (p.get("highlights", 0) / 100.0) * 0.35 * lum ** 2
+        x += lift[..., None]
+    x -= 0.5
+    x *= contrast
+    x += 0.5
+    np.clip(x, 0.0, 1.0, out=x)
+    x *= 255.0
+    x += 0.5
+    return x.astype(np.uint8)
 
 
 def _map_f(m, shape):
@@ -70,11 +86,15 @@ def apply_local_light(arr, light_map):
     if light_map is None or not light_map.any():
         return arr
     m = _map_f(light_map, arr.shape[:2])
-    x = arr.astype(np.float32) / 255.0 * (2.0 ** (m * LOCAL_LIGHT_EV))[..., None]
+    touched = m != 0
+    m = m[touched]
+    x = arr[touched].astype(np.float32) / 255.0 * (2.0 ** (m * LOCAL_LIGHT_EV))[..., None]
     knee = np.where(x > 0.8, 0.8 + 0.2 * np.tanh((x - 0.8) / 0.2), x)     # lifted skin must not blow out
     mix = np.clip(m * 20.0, 0.0, 1.0)[..., None]
     x = x + (knee - x) * mix
-    return (np.clip(x, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    out = arr.copy()
+    out[touched] = (np.clip(x, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8)
+    return out
 
 
 def paint_map(m, x, y, radius, value, softness=1.0):
@@ -296,18 +316,26 @@ def interior_mask(alpha_u8):
     k = 256.0 / max(h, w)
     size = (max(8, round(w * k)), max(8, round(h * k)))
     small = np.asarray(Image.fromarray(alpha_u8).resize(size, Image.BOX), dtype=np.float32) / 255.0
-    low = (small < 0.3).astype(np.uint8) * 255
+    low = small < 0.3
     seed = np.zeros_like(low)
     seed[0, :], seed[-1, :], seed[:, 0], seed[:, -1] = low[0, :], low[-1, :], low[:, 0], low[:, -1]
     if not seed.any():
         return np.zeros((h, w), np.float32)
+    # Equivalent 3x3 dilation using two vectorized passes over the binary mask.
     cur = seed
-    for _ in range(600):                      # flood fill from the border, a pixel ring at a time
-        nxt = np.minimum(np.asarray(Image.fromarray(cur).filter(ImageFilter.MaxFilter(3))), low)
+    tmp, nxt = np.empty_like(cur), np.empty_like(cur)
+    for _ in range(600):
+        tmp[:] = cur
+        tmp[1:] |= cur[:-1]
+        tmp[:-1] |= cur[1:]
+        nxt[:] = tmp
+        nxt[:, 1:] |= tmp[:, :-1]
+        nxt[:, :-1] |= tmp[:, 1:]
+        nxt &= low
         if np.array_equal(nxt, cur):
             break
-        cur = nxt
-    near = np.asarray(Image.fromarray(cur).filter(ImageFilter.MaxFilter(7))) > 0     # the outline band
+        cur, nxt = nxt, cur
+    near = _minmax(cur, 3)[1]
     prot = (~near).astype(np.float32)
     return np.clip(_resize_f(prot, (w, h)), 0.0, 1.0)
 
@@ -371,47 +399,67 @@ def export_alpha(rgb_full, alpha_u8, feather, shrink, sharp, edge_map=None):
     return finish_alpha(up, feather, shrink, sharp, scale, prot, edge_map)
 
 
-def _decontaminate(rgb, alpha):
-    h, w = alpha.shape
-    sigma = max(2.0, 3.0 * max(h, w) / WORK_PX)
-    clear = (alpha < 0.03).astype(np.uint8) * 255
-    weight = np.asarray(Image.fromarray(clear).filter(ImageFilter.GaussianBlur(sigma)), dtype=np.float32) / 255.0
-    prem = (rgb * (clear[..., None] > 0)).astype(np.uint8)
-    blurred = np.asarray(Image.fromarray(prem).filter(ImageFilter.GaussianBlur(sigma)), dtype=np.float32)
-    back = blurred / np.maximum(weight, 1e-3)[..., None]
-    fg = rgb.astype(np.float32)
-    a = alpha[..., None]
-    unmixed = np.clip((fg - (1 - a) * back) / np.maximum(a, 0.25), 0.0, 255.0)
-    use = (weight > 0.02) & (alpha < 0.97)
-    return np.where(use[..., None], unmixed, fg)
-
-
-def compose_transparent(rgb, alpha, clean=True):
+def _composite(rgb, alpha, bg, clean):
+    """Only partially covered pixels need floating point blending or edge cleanup."""
     h, w = rgb.shape[:2]
     if alpha.shape != (h, w):
         alpha = np.clip(np.asarray(Image.fromarray(alpha).resize((w, h), Image.BICUBIC), dtype=np.float32), 0.0, 1.0)
-    fg = _decontaminate(rgb, alpha) if clean else rgb.astype(np.float32)
-    out = np.concatenate([np.clip(fg, 0.0, 255.0), alpha[..., None] * 255.0], axis=2)
-    return (out + 0.5).astype(np.uint8)
+    transparent = bg is None
+    if transparent:
+        out = np.empty((h, w, 4), dtype=np.uint8)
+        out[..., :3] = rgb
+        out[..., 3] = (alpha * 255 + 0.5).astype(np.uint8)
+    else:
+        out = rgb.copy()
+        bg = np.asarray(bg, dtype=np.uint8)
+        np.copyto(out, bg, where=(alpha <= 0)[..., None])
+
+    mixed = (alpha > 0) & (alpha < 1)
+    if not mixed.any():
+        return out
+    if clean:
+        blur = ImageFilter.GaussianBlur(max(2.0, 3.0 * max(h, w) / WORK_PX))
+        clear = Image.fromarray((alpha < 0.03).astype(np.uint8) * 255)
+        weight = np.asarray(clear.filter(blur))
+        prem = Image.new("RGB", (w, h))
+        prem.paste(Image.fromarray(rgb), mask=clear)
+        blurred = np.asarray(prem.filter(blur))
+
+    # Bound temporary allocations even for large, mostly translucent photos.
+    for y in range(0, h, 256):
+        iy, ix = np.nonzero(mixed[y:y + 256])
+        if not iy.size:
+            continue
+        iy += y
+        a = alpha[iy, ix, None]
+        fg = rgb[iy, ix].astype(np.float32)
+        if clean:
+            wt = weight[iy, ix, None].astype(np.float32) / 255.0
+            back = blurred[iy, ix] / np.maximum(wt, 1e-3)
+            unmixed = np.clip((fg - (1 - a) * back) / np.maximum(a, 0.25), 0, 255)
+            fg = np.where((wt > 0.02) & (a < 0.97), unmixed, fg)
+        if not transparent:
+            fg = fg * a + (bg if bg.ndim == 1 else bg[iy, ix]) * (1 - a)
+        out[iy, ix, :3] = (fg + 0.5).astype(np.uint8)
+    return out
+
+
+def compose_transparent(rgb, alpha, clean=True):
+    return _composite(rgb, alpha, None, clean)
 
 
 def over_checker(rgba, tile=12, origin=(0, 0)):
     h, w = rgba.shape[:2]
-    yy, xx = np.mgrid[0:h, 0:w]
+    yy, xx = np.ogrid[:h, :w]
     xx, yy = xx + origin[0], yy + origin[1]
-    shade = np.where(((xx // tile) + (yy // tile)) % 2 == 0, 255.0, 225.0)[..., None]
-    a = rgba[..., 3:4].astype(np.float32) / 255.0
-    return ((rgba[..., :3] * a + shade * (1 - a)) + 0.5).astype(np.uint8)
+    shade = np.where(((xx // tile) + (yy // tile)) % 2 == 0, 255, 225).astype(np.uint8)
+    checker = Image.fromarray(shade).convert("RGB")
+    checker.paste(Image.fromarray(rgba[..., :3]), mask=Image.fromarray(rgba[..., 3]))
+    return np.asarray(checker)
 
 
 def compose(rgb, alpha, bg, clean=True):
-    h, w = rgb.shape[:2]
-    if alpha.shape != (h, w):
-        alpha = np.clip(np.asarray(Image.fromarray(alpha).resize((w, h), Image.BICUBIC), dtype=np.float32), 0.0, 1.0)
-    fg = _decontaminate(rgb, alpha) if clean else rgb.astype(np.float32)
-    a = alpha[..., None]
-    out = fg * a + np.array(bg, dtype=np.float32) * (1 - a)
-    return (np.clip(out, 0.0, 255.0) + 0.5).astype(np.uint8)
+    return _composite(rgb, alpha, bg, clean)
 
 
 def paint(alpha, x, y, radius, value, softness=0.35):

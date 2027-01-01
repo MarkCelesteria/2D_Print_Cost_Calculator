@@ -125,94 +125,111 @@ def _draw(page, d):
     row("Date", when.strftime("%b %d, %Y  %I:%M %p"))
     if d.get("customer_tin"):
         row("Customer TIN", d["customer_tin"])
-    row("File", names[0] if len(names) == 1 else f"{len(names)} files")
-    if d.get("poster"):
-        row("Poster", f"{d['poster']['grid']} = {d['poster']['sheets']} sheets")
-        row("Poster size", d["poster"]["size"])
-    if d.get("idphoto"):
-        row("ID photos", f"{d['idphoto']['photos']} pcs")
-        wrap_row("Sizes", d["idphoto"]["summary"])
-    row("Paper", d["paper"])
-    row("Paper type", d.get("paper_type", "Plain paper"))
-    row("Mode / Quality", f"{MODES.get(d['mode'], 'Color')} / {d['quality'].title()}")
-    lay = d.get("layout")
-    if lay:
-        row("Layout", lay["name"])
-        row("Sheets", f"{lay['sheets']} ({lay['pages']} pages)")
+    if r.get("items"):
+        rule()
+        for i, item in enumerate(r["items"], 1):
+            wrap_row(f"Item {i}", item["name"], font="hebo")
+            if "quantity" in item:
+                row(f"{item['quantity']} x {item['price']:.2f}", f"{item['gross']:.2f}")
+            else:
+                wrap_row("Print", item["detail"], size=8)
+                row("Price", f"{item['gross']:.2f}")
+            for label, amount in item["discount_lines"]:
+                row(label, f"-{amount:.2f}")
+            row("Amount", f"{item['total']:.2f}", font="hebo")
+            rule()
+        row("Subtotal", f"{r['gross']:.2f}")
+        if r["discount_amount"]:
+            row("Discounts", f"-{r['discount_amount']:.2f}")
     else:
-        if has_copies(pages):
-            wrap_row("Pages", f"{format_page_plan(pages)} ({len(pages)} printed)")
+        row("File", names[0] if len(names) == 1 else f"{len(names)} files")
+        if d.get("poster"):
+            row("Poster", f"{d['poster']['grid']} = {d['poster']['sheets']} sheets")
+            row("Poster size", d["poster"]["size"])
+        if d.get("idphoto"):
+            row("ID photos", f"{d['idphoto']['photos']} pcs")
+            wrap_row("Sizes", d["idphoto"]["summary"])
+        row("Paper", d["paper"])
+        row("Paper type", d.get("paper_type", "Plain paper"))
+        row("Mode / Quality", f"{MODES.get(d['mode'], 'Color')} / {d['quality'].title()}")
+        lay = d.get("layout")
+        if lay:
+            row("Layout", lay["name"])
+            row("Sheets", f"{lay['sheets']} ({lay['pages']} pages)")
         else:
-            row("Pages", f"{format_page_ranges(pages)} ({len(pages)} of {d['page_count']})" if pages
-                else f"All ({r['num_pages']})")
-    row("Color / B&W", f"{r['color_pages']} / {r['num_pages'] - r['color_pages']}")
-    rule()
+            if has_copies(pages):
+                wrap_row("Pages", f"{format_page_plan(pages)} ({len(pages)} printed)")
+            else:
+                row("Pages", f"{format_page_ranges(pages)} ({len(pages)} of {d['page_count']})" if pages
+                    else f"All ({r['num_pages']})")
+        row("Color / B&W", f"{r['color_pages']} / {r['num_pages'] - r['color_pages']}")
+        rule()
 
-    # per-page color use (% of each ink) and price (ink + paper)
-    edges = [M + 100, M + 134, M + 168, M + 202, W - M] if lay else [M + 78, M + 116, M + 154, M + 192, W - M]
+        # per-page color use (% of each ink) and price (ink + paper)
+        edges = [M + 100, M + 134, M + 168, M + 202, W - M] if lay else [M + 78, M + 116, M + 154, M + 192, W - M]
 
-    def cells(vals, font="helv", color=INK, size=8):
-        nonlocal y
-        page.insert_text((M, y), vals[0], fontname=font, fontsize=size, color=color)
-        for x, v in zip(edges, vals[1:]):
-            w = fitz.get_text_length(v, fontname=font, fontsize=size)
-            page.insert_text((x - w, y), v, fontname=font, fontsize=size, color=color)
-        y += size * 1.65
+        def cells(vals, font="helv", color=INK, size=8):
+            nonlocal y
+            page.insert_text((M, y), vals[0], fontname=font, fontsize=size, color=color)
+            for x, v in zip(edges, vals[1:]):
+                w = fitz.get_text_length(v, fontname=font, fontsize=size)
+                page.insert_text((x - w, y), v, fontname=font, fontsize=size, color=color)
+            y += size * 1.65
 
-    per = r["per_page"]
-    if lay and (len(per) + 1) // 2 <= DETAIL_MAX:
-        center("Color use per sheet (%)", 9, "hebo", gap=1.7)
-        cells(["Sheet (pages)", "C", "M", "Y", "K", "Price"], "hebo", MUTED)
-        for i in range(0, len(per), 2):
-            group = per[i:i + 2]
-            label = _fit(f"{i // 2 + 1} ({format_page_ranges(lay['sheet_pages'][i // 2])})", 8, 76)
-            cells([label] + [f"{sum(p['coverage'][k] for p in group) * 100:.1f}" for k in "CMYK"]
-                  + [f"{sum(p['page_cost'] for p in group):.2f}"])
-    elif len(group_copies(per)) <= DETAIL_MAX:
-        center("Color use per page (%)", 9, "hebo", gap=1.7)
-        cells(["Page", "C", "M", "Y", "K", "Price"], "hebo", MUTED)
-        for p in group_copies(per):
-            c = p["coverage"]
-            label = f"{p['page']} x{p['copies']}" if p["copies"] > 1 else str(p["page"])
-            cells([label] + [f"{c[k] * 100:.1f}" for k in "CMYK"] + [f"{p['page_cost']:.2f}"])
-    else:
-        center("Color use summary (average %)", 9, "hebo", gap=1.7)
-        cells(["Type", "C", "M", "Y", "K", "Price"], "hebo", MUTED)
-        for label, group in (("Color", [p for p in per if p["is_color"]]),
-                             ("B&W", [p for p in per if not p["is_color"]])):
-            if not group:
-                continue
-            avg = [sum(p["coverage"][k] for p in group) / len(group) * 100 for k in "CMYK"]
-            cells([f"{label} x{len(group)}"] + [f"{a:.1f}" for a in avg]
-                  + [f"{sum(p['page_cost'] for p in group):.2f}"])
-    rule(dashed=False)
-    if r["min_topup"] > 0:
-        cells(["Min. mark-up", "", "", "", "", f"{r['min_topup']:.2f}"])
-    max_cut = r.get("max_cut", 0)
-    if max_cut > 0:
-        cells(["Max price cap", "", "", "", "", f"-{max_cut:.2f}"])
-    page_total = sum(p["page_cost"] for p in r["per_page"]) + r["min_topup"] - max_cut
-    cells(["Total", "", "", "", "", f"{page_total:.2f}"], "hebo")
-    y -= 4
-    rule()
-
-    if r.get("poster_fee") is not None:
-        row(r["poster_fee_label"], f"{r['poster_fee']:.2f}", font="hebo", label_color=INK)
-        y += 3
-    else:
-        row("Ink", f"{r['ink_total']:.2f}", label_color=INK)
-        row("Paper", f"{r['paper_total']:.2f}", label_color=INK)
-        row("Subtotal", f"{r['subtotal']:.2f}", font="hebo", label_color=INK)
-        y += 3
-        handling = sum(r["category_amounts"].values())
-        if handling > 0:
-            row("Service & production handling", f"{handling:.2f}")
+        per = r["per_page"]
+        if lay and (len(per) + 1) // 2 <= DETAIL_MAX:
+            center("Color use per sheet (%)", 9, "hebo", gap=1.7)
+            cells(["Sheet (pages)", "C", "M", "Y", "K", "Price"], "hebo", MUTED)
+            for i in range(0, len(per), 2):
+                group = per[i:i + 2]
+                label = _fit(f"{i // 2 + 1} ({format_page_ranges(lay['sheet_pages'][i // 2])})", 8, 76)
+                cells([label] + [f"{sum(p['coverage'][k] for p in group) * 100:.1f}" for k in "CMYK"]
+                      + [f"{sum(p['page_cost'] for p in group):.2f}"])
+        elif len(group_copies(per)) <= DETAIL_MAX:
+            center("Color use per page (%)", 9, "hebo", gap=1.7)
+            cells(["Page", "C", "M", "Y", "K", "Price"], "hebo", MUTED)
+            for p in group_copies(per):
+                c = p["coverage"]
+                label = f"{p['page']} x{p['copies']}" if p["copies"] > 1 else str(p["page"])
+                cells([label] + [f"{c[k] * 100:.1f}" for k in "CMYK"] + [f"{p['page_cost']:.2f}"])
+        else:
+            center("Color use summary (average %)", 9, "hebo", gap=1.7)
+            cells(["Type", "C", "M", "Y", "K", "Price"], "hebo", MUTED)
+            for label, group in (("Color", [p for p in per if p["is_color"]]),
+                                 ("B&W", [p for p in per if not p["is_color"]])):
+                if not group:
+                    continue
+                avg = [sum(p["coverage"][k] for p in group) / len(group) * 100 for k in "CMYK"]
+                cells([f"{label} x{len(group)}"] + [f"{a:.1f}" for a in avg]
+                      + [f"{sum(p['page_cost'] for p in group):.2f}"])
+        rule(dashed=False)
         if r["min_topup"] > 0:
-            row("Minimum price mark-up", f"{r['min_topup']:.2f}")
+            cells(["Min. mark-up", "", "", "", "", f"{r['min_topup']:.2f}"])
+        max_cut = r.get("max_cut", 0)
         if max_cut > 0:
-            row("Max price cap", f"-{max_cut:.2f}")
-    for label, amount in r.get("discount_lines", []):
-        row(label, f"-{amount:.2f}")
+            cells(["Max price cap", "", "", "", "", f"-{max_cut:.2f}"])
+        page_total = sum(p["page_cost"] for p in r["per_page"]) + r["min_topup"] - max_cut
+        cells(["Total", "", "", "", "", f"{page_total:.2f}"], "hebo")
+        y -= 4
+        rule()
+
+        if r.get("poster_fee") is not None:
+            row(r["poster_fee_label"], f"{r['poster_fee']:.2f}", font="hebo", label_color=INK)
+            y += 3
+        else:
+            row("Ink", f"{r['ink_total']:.2f}", label_color=INK)
+            row("Paper", f"{r['paper_total']:.2f}", label_color=INK)
+            row("Subtotal", f"{r['subtotal']:.2f}", font="hebo", label_color=INK)
+            y += 3
+            handling = sum(r["category_amounts"].values())
+            if handling > 0:
+                row("Service & production handling", f"{handling:.2f}")
+            if r["min_topup"] > 0:
+                row("Minimum price mark-up", f"{r['min_topup']:.2f}")
+            if max_cut > 0:
+                row("Max price cap", f"-{max_cut:.2f}")
+        for label, amount in r.get("discount_lines", []):
+            row(label, f"-{amount:.2f}")
     rule(dashed=False)
 
     row("TOTAL", f"{r['total']:.2f}", size=13, font="hebo", label_color=INK)

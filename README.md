@@ -20,11 +20,27 @@ Current version: see `APP_VERSION` in `printcost/core/updater.py`.
 - **ID photo sheets** — pack photos of several sizes (1×1, 2×2, passport, stamp, wallet, custom) onto one sheet, with cut lines, optional signature strips, and a zoomable sheet preview.
 - **Photo editor** — remove or replace the background, touch up the cutout edges with brushes, and fix the lighting, all on your PC.
 - **Receipt and printing** — receipt image / PDF with your shop name (and permit/TIN if set), and direct printing.
+- **Shopping cart** — combine independent print jobs, ID sheets, posters and services in one payment and receipt.
+- **Profit protection** — see estimated costs and net profit as you price a job or apply discounts. Confirm any below-cost items before taking payment.
 - **System tray** — closing the window hides it to the tray; click the tray icon to bring it back.
 - **Single instance** — opening a second copy (or a file) hands over to the running one. If the running copy is older, you are asked whether to replace it.
 - **Start with Windows** — optional; starts minimized in the tray.
 - **Automatic updates** — checks GitHub releases daily, verifies the download's checksum, and the installed Windows app can update itself.
 - **Right-click "Calculate Print Cost"** — optional, see `docs/add_context_menu.reg`.
+
+## Orders and checkout
+
+1. Calculate a job and choose **Add to cart**. Repeat for each job. The cart keeps a temporary copy of each prepared PDF with its own print settings, layout and page selection.
+2. Open **Cart & services** on the Calculate tab. Use **Add service** for scanning, lamination, binding, editing or any service name you type. Enter the quantity, selling price and estimated cost per unit, including supplies and labor. You can save the rates for reuse. Services can also be sold on their own.
+3. Use **Print selected** for each job. **Hold order** lets you name and set aside an order while serving another customer. Held and active orders last until the app exits. Closing to the system tray keeps them available.
+4. Choose **Checkout**, enter payment and confirm. Each print job retains its own bulk discount. A named discount selected at checkout applies to services and jobs without a named discount of their own. The combined discount on any item is capped at 100%.
+5. One checkout records one order in **Sales**. You can still print individual jobs from the paid cart until you click **Done**. The receipt can be reopened from Sales after that. The temporary print copies are discarded when you close the paid order or remove a job.
+
+**Checkout this job** takes payment for just the current calculation. Canceling payment leaves the job or order unpaid.
+
+Estimated net profit is the amount after discounts minus material costs, the configured labor, maintenance, electricity, spoilage and printer allowances, and the costs entered for services. Paper is counted by physical sheets. Discounts and fixed selling prices leave these costs unchanged. The profit percentage is a markup. A below-cost warning allows you to approve an exception. These estimates stay off customer receipts.
+
+The Sales tab reports estimated net profit for orders that recorded their costs. Older sales keep their original bank allocations and are excluded from this estimate. Spending from a bank is tracked separately to avoid deducting estimated costs twice.
 
 ## Full preview editor
 
@@ -72,10 +88,13 @@ print_cost_calculator/
     core/                  <- logic and services
       analyzer.py          <- CMYK conversion, PDF/DOCX rendering, cost math
       pricing.py           <- settings (settings.json) and discount tiers
+      orders.py            <- job and service pricing, discounts and profit estimates
+      saleslog.py          <- saved receipts, monthly totals and banks
       poster.py            <- poster slicing, preview image, poster pricing
       layout.py            <- double-sided and booklet page ordering
       idphoto.py           <- ID photo sheet packing
       photofx.py           <- photo editing: lighting, cutout edges, background compositing
+      photo_render.py      <- moving previews, settled previews and photo export
       matting.py           <- background removal models (download, run, merge)
       pdf_editor.py        <- editing pages and images in a PDF
       updater.py           <- checks GitHub and updates the exe
@@ -84,6 +103,8 @@ print_cost_calculator/
       worker.py            <- background threads for loading and analysis
     ui/                    <- everything the user sees
       calculate_tab.py     <- file picker, preview, options, results
+      cart_dialog.py       <- mixed orders, services and held orders
+      payment_dialog.py    <- discounts, profit warnings and payment
       settings_tab.py      <- paper sizes, ink prices, percentages, discounts
       full_preview_dialog.py <- full preview and the editor
       poster_dialog.py     <- the Poster window
@@ -169,8 +190,7 @@ Press **Edit photo** in the ID photo window. Everything runs on your PC, and the
 - **Background**: *Remove background* makes the cutout (*Redo cutout* once there is one, *Clear* goes back to the original).
   The background can be White, Blue, Red, a custom color, transparent, or an imported picture (scaled to cover, never stretched).
   *Feather*, *Shrink edge* and *Edge sharpness* shape the cutout edge.
-- **High quality**: a slower, bigger model that finds hats, headwear, veils and other accessories. It shows
-  its progress, and closing the progress window cancels it. *Accessory detail* sets how much of the accessory
+- **High quality** uses a slower, bigger model that finds hats, headwear, veils and other accessories. You can keep adjusting the lighting while the cutout runs or click **Cancel cutout**. *Accessory detail* sets how much of the accessory
   shapes is added everywhere.
 - **Brushes**: Restore, Erase, Accessory (needs a High quality cutout), Lighten, Darken, Sharpen edge, Smooth edge,
   and two Clear brushes that remove earlier light or edge strokes. Brush size, Strength and Undo (Ctrl+Z) apply.
@@ -178,8 +198,9 @@ Press **Edit photo** in the ID photo window. Everything runs on your PC, and the
 - Controls that can't be used yet are greyed out: the edge sliders and most brushes need a cutout, and Accessory detail
   and the Accessory brush need a High quality cutout.
 
-The background remover needs the `onnxruntime` package (the app tells you if it is missing). On first use it asks to
-download a small model (about 26 MB). High quality needs an extra model (about 200 MB), which can be downloaded
+The editor shows a smaller preview during slider movement, then sharpens the preview after you pause. **Use this photo** applies the latest settings to the chosen export resolution. Redoing a cutout in the same editing session reuses the model output.
+
+The background remover needs the `onnxruntime` package. The app uses the bundled model when available, otherwise it offers to download it (about 26 MB). High quality needs an extra model (about 200 MB), which can be downloaded
 in the app or imported from a file. Models are saved in `%APPDATA%\PrintCostCalculator\models` and work offline afterwards.
 
 ## Turning it into a real double-clickable app
@@ -212,10 +233,13 @@ and any discounts are applied. The exact rules are in `compute_cost` in `printco
 
 ## Known limitations
 
-- Ink prices are per full page, flat regardless of paper size; only paper cost scales with the sheet you pick.
+- Ink estimates scale with paper area relative to the configured reference area. Actual usage varies by printer.
 - `.docx` without LibreOffice uses a rough text-coverage estimate and shows no preview thumbnail.
 - No Word/WPS add-in integration: standalone app, pick the file manually.
 - Renders at 150 DPI for speed; large or many-page PDFs may take a few seconds, and the scanning animation covers this wait.
 - The image editor only edits normal (unrotated, non-inline) images, and a selection stays on one page.
-- Background removal runs on the CPU. High quality can take up to a minute, and cancelling it stops the window at once
-  but the CPU stays busy until the model finishes its current step.
+- Background removal runs on the CPU. The first high-quality cutout can still take time depending on the PC.
+
+## Tests
+
+Run `python -B -m unittest discover -s tests -v` from the project root. The tests use offscreen Qt windows and temporary data.

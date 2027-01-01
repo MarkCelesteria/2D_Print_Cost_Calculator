@@ -22,8 +22,9 @@ from printcost.core.analyzer import (render_pdf_page, apply_preview_mode, comput
 from printcost.ui.full_preview_dialog import FullPreviewDialog
 from printcost.ui.print_helper import print_pdf, print_duplex
 from printcost.ui.receipt import ReceiptDialog
-from printcost.ui.payment_dialog import PaymentDialog
-from printcost.core import saleslog
+from printcost.ui.payment_dialog import profit_row, take_payment, show_profit
+from printcost.ui.cart_dialog import Cart, CartDialog, CartLine
+from printcost.core import orders
 from printcost.core import poster
 from printcost.core import idphoto
 from printcost.core import layout as page_layout
@@ -105,6 +106,10 @@ class CalculateTab(QWidget):
         self.pct_inputs = {}
         self.quality_inputs = {}
         self.manual_discount = None
+        self.cart = Cart()
+        self._add_btn = None
+        self._cart_line = self._paid_receipt = None
+        QApplication.instance().aboutToQuit.connect(self.cart.clear)
         self._pending_options = None
         self._doc_edited = False
         self.setAcceptDrops(True)
@@ -266,6 +271,11 @@ class CalculateTab(QWidget):
         self.refresh_btn = QPushButton("⟳ Refresh")
         self.refresh_btn.setObjectName("secondary")
         self.refresh_btn.clicked.connect(self._on_refresh_clicked)
+        self.cart_btn = QPushButton("Cart && services (0)")
+        self.cart_btn.setObjectName("primary")
+        self.cart_btn.setStyleSheet("padding: 7px 14px;")
+        self.cart_btn.setToolTip("Review print jobs, add services or resume a held order")
+        self.cart_btn.clicked.connect(self._open_cart)
 
         opts_card, opts_layout = card(QGridLayout)
         opts_layout.setHorizontalSpacing(10)
@@ -431,7 +441,25 @@ class CalculateTab(QWidget):
         self.results_layout.setSpacing(10)
         self.results_scroll.setWidget(self.results_container)
         right_col.addWidget(self.results_scroll, 1)
+        self._start_hint()
         self._update_input_states()
+
+    def _start_hint(self):
+        box, layout = card()
+        title = QLabel("Start an order")
+        title.setObjectName("cardHeader")
+        layout.addWidget(title)
+        for text in (
+            "<b>Print a file</b> · Browse or drop a file, choose your settings and click <b>Calculate Cost</b>.",
+            "<b>Combine jobs</b> · Choose <b>Add to cart</b> after each calculation. Open <b>Cart &amp; services</b> "
+            "for one payment and receipt.",
+            "<b>Charge for a service</b> · Choose <b>Add service</b> in the cart. You can sell a service on its own.",
+        ):
+            hint = QLabel(text)
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+        self.results_layout.addWidget(box)
+        self.results_layout.addStretch()
 
     def _sync_pct(self, *_):
         for i, (key, label) in enumerate(PCT_LABELS):
@@ -490,6 +518,7 @@ class CalculateTab(QWidget):
         self.scan_btn.setEnabled(False)
         self.status_label.setText("")
         self._clear_results()
+        self._start_hint()
 
     def _set_badges(self, *names):
         """Small magenta tags next to the file name: Poster, Edited, Double-sided..."""
@@ -713,6 +742,7 @@ class CalculateTab(QWidget):
             return
         self._load_id += 1
         load_id = self._load_id
+        self._clear_results()
         self._set_badges()
         self._analysis_cache = {}
         self._loading = True
@@ -1390,6 +1420,7 @@ class CalculateTab(QWidget):
         self.print_mode = mode
         self.print_quality = quality
         self._calc_load_id = self._load_id
+        self._calc_options = self._current_options()
 
         min_bw = pricing.size_rule(size, "min_bw", self.settings.get("min_price_per_page"))
         min_color = pricing.size_rule(size, "min_color", self.settings.get("min_price_color"))
@@ -1532,17 +1563,21 @@ class CalculateTab(QWidget):
 
     def _on_success(self, result, is_approx):
         self._set_calculating(False)
-        if self._calc_load_id == self._load_id:
-            self._analysis_cache[self.print_mode] = (result["all_coverage"], is_approx)
+        if self._calc_load_id != self._load_id or self._calc_options != self._current_options():
+            self.status_label.setText("Document or options changed. Please calculate again.")
+            return
+        self._analysis_cache[self.print_mode] = (result["all_coverage"], is_approx)
         self.status_label.setText("Done." + (" (approximate estimate)" if is_approx else ""))
         self._render_results(result, self.paper, is_approx)
         self._save_history(result)
 
     def _clear_results(self):
+        self._add_btn = None
         while self.results_layout.count():
             item = self.results_layout.takeAt(0)
             w = item.widget()
             if w:
+                w.hide()
                 w.deleteLater()
 
     def _row(self, layout, label, value, muted=False):
@@ -1559,8 +1594,11 @@ class CalculateTab(QWidget):
 
     def _render_results(self, result, paper, is_approx, notify=True):
         self._result, self._result_paper, self._result_approx = result, paper, is_approx
+        if notify:
+            self._cart_line = self._paid_receipt = None
+            self._bulk = pricing.bulk_pct(self.settings.get("bulk_discounts"), result["num_pages"])
         poster.apply_pricing(result, self.poster_job, self.page_count)
-        self._apply_discounts(result)
+        result.update(self._quote(self.manual_discount))
         cb = getattr(self, "on_calculated", None)
         if cb and notify:
             from PyQt6.QtCore import QTimer
@@ -1625,7 +1663,8 @@ class CalculateTab(QWidget):
             for key, label in PCT_LABELS:
                 pct = result["percentages"].get(key, 0)
                 amt = result["category_amounts"].get(key, 0)
-                self._row(summary_layout, f"{label.replace(' %','')} ({pct:g}%)", f"{amt:.2f}", muted=True)
+                label = "Profit markup" if key == "profit" else label.replace(" %", "")
+                self._row(summary_layout, f"{label} ({pct:g}%)", f"{amt:.2f}", muted=True)
 
             if result["min_topup"] > 0:
                 self._row(summary_layout, "Minimum price top-up", f"{result['min_topup']:.2f}", muted=True)
@@ -1649,6 +1688,9 @@ class CalculateTab(QWidget):
         total_row.addStretch()
         total_row.addWidget(total_value)
         summary_layout.addLayout(total_row)
+        profit = QLabel()
+        show_profit(profit, result)
+        summary_layout.addLayout(profit_row(profit))
 
         if is_approx:
             note = QLabel("Approximate: .docx text coverage is estimated (install LibreOffice for exact results).")
@@ -1659,18 +1701,26 @@ class CalculateTab(QWidget):
         summary_layout.addSpacing(4)
         actions = QHBoxLayout()
         actions.setSpacing(8)
+        self._disc_btn = None
         if self.settings.get("discounts"):
             md = self.manual_discount
             name = md["name"] if md and len(md["name"]) <= 14 else (md["name"][:13] + "…" if md else "")
             disc_btn = self._action_button(name or "Apply Discount", "tag", self._choose_discount)
             disc_btn.setToolTip("Choose a discount")
+            self._disc_btn = disc_btn
             actions.addWidget(disc_btn, 1)
         actions.addWidget(self._action_button("Print", "printer", self._on_print_clicked, cta=True), 1)
         receipt_data = self._receipt_data(result, paper)
         self._receipt = receipt_data
-        actions.addWidget(self._action_button(
-            "View Receipt", "receipt", self._view_receipt), 1)
+        self._receipt_btn = self._action_button("Checkout", "receipt", self._view_receipt)
+        actions.addWidget(self._receipt_btn, 1)
         summary_layout.addLayout(actions)
+        self._add_btn = QPushButton("+ Add to cart")
+        self._add_btn.setToolTip("Save this job with its print settings and add another job or service.")
+        self._add_btn.setObjectName("primary")
+        self._add_btn.clicked.connect(self._add_to_cart)
+        summary_layout.addWidget(self._add_btn)
+        self._sync_cart()
 
         self.results_layout.addWidget(summary_card)
 
@@ -1728,22 +1778,25 @@ class CalculateTab(QWidget):
         btn.clicked.connect(lambda: slot())
         return btn
 
-    def _apply_discounts(self, result):
-        """Bulk (automatic) + the chosen named discount, both taken off the gross total."""
-        gross = result["gross"]
-        bulk = min(100.0, pricing.bulk_pct(self.settings.get("bulk_discounts"), result["num_pages"]))
-        lines = []
-        if bulk:
-            lines.append((f"Bulk discount ({bulk:g}%)", gross * bulk / 100))
-        md = self.manual_discount
-        if md:
-            pct = min(md["pct"], 100.0 - bulk)
-            lines.append((f"{md['name']} ({pct:g}%)", gross * pct / 100))
-        amount = sum(a for _, a in lines)
-        result.update(discount_lines=lines, discount_amount=amount,
-                      discount_pct=amount / gross * 100 if gross else 0.0, total=gross - amount)
+    def _current_options(self):
+        return (self.resolved_pdf_path, self.paper_combo.currentText(), self.type_combo.currentText(),
+                self.mode_combo.currentText(), self.quality_combo.currentText(), self.pages_input.text(),
+                self.layout_mode, tuple(f.text() for f in self.pct_inputs.values()))
+
+    def _ready_for_sale(self):
+        if self._loading or self._layout_busy or self._calc_options != self._current_options():
+            notice(self, "warn", "Options changed", "Press Calculate again to update this job.")
+            return False
+        return True
+
+    def _quote(self, discount):
+        result = self._result
+        costs = orders.print_costs(result, self._result_paper["price"])
+        return orders.quote(result["gross"], costs, self._bulk, discount)
 
     def _choose_discount(self):
+        if not self._ready_for_sale():
+            return
         discounts = self.settings.get("discounts", [])
         items = ["No discount"] + [f"{d['name']} ({d['pct']:g}%)" for d in discounts]
         names = [d["name"] for d in discounts]
@@ -1774,70 +1827,94 @@ class CalculateTab(QWidget):
             "result": result,
         }
 
-    def _log_sale(self, data):
-        result = getattr(self, "_result", None)
-        if result is None or getattr(self, "_logged_result", None) is result:
+    def _sync_cart(self):
+        held = len(self.cart.held)
+        self.cart_btn.setText(f"Cart && services ({len(self.cart.active)})" + (f" · {held} held" if held else ""))
+        if self._add_btn is None:
             return
-        try:
-            saleslog.log_sale(data)
-            self._logged_result = result
-        except Exception:
-            pass
+        queued = self.cart.contains(self._cart_line)
+        if self._cart_line and self._cart_line.paid:
+            self._paid_receipt = self._cart_line.paid
+        paid = self._paid_receipt is not None
+        self._add_btn.setText("Paid" if paid else "In cart" if queued else "+ Add to cart")
+        self._add_btn.setEnabled(not queued and not paid)
+        self._receipt_btn.setText("Open cart" if queued else "View receipt" if paid else "Checkout this job")
+        self._receipt_btn.setToolTip("Review this order in the cart." if queued else
+                                     "Open the saved receipt." if paid else
+                                     "Take payment for just this job. Use Add to cart to combine it with other items.")
+        if self._disc_btn:
+            self._disc_btn.setEnabled(not queued and not paid)
 
-    def _apply_discount_choice(self, discount):
-        self.manual_discount = discount
-        self._apply_discounts(self._result)
-        result = self._result
-        return result["gross"], result["discount_amount"], result["total"]
+    def _open_cart(self):
+        dialog = CartDialog(self, self.cart, self.settings)
+        dialog.exec()
+        dialog.deleteLater()
+        if self._add_btn is not None and self._cart_line and self._cart_line.paid and not self._paid_receipt:
+            self.manual_discount = self._cart_line.item["selected_discount"]
+            self._clear_results()
+            self._render_results(self._result, self._result_paper, self._result_approx, notify=False)
+            self.status_label.setText("Paid in cart. View receipt shows the complete order.")
+        self._sync_cart()
+        if dialog.browse_requested:
+            self._browse()
+
+    def _add_to_cart(self):
+        if self._paid_receipt or self.cart.contains(self._cart_line) or not self._ready_for_sale():
+            return
+        item = orders.print_item(self._receipt, self._bulk, self.manual_discount)
+        try:
+            self._cart_line = CartLine.snapshot(item, self.resolved_pdf_path, self._print_options())
+        except OSError as error:
+            QMessageBox.warning(self, "Couldn't add item", str(error))
+            return
+        self.cart.active.append(self._cart_line)
+        self._sync_cart()
+        self.status_label.setText("Added to cart. Load another job or open Cart & services to check out.")
 
     def _view_receipt(self):
-        result, paper = self._result, self._result_paper
-        paid = getattr(self, "_paid_receipt", None)
-        if paid is not None and getattr(self, "_logged_result", None) is result:
-            ReceiptDialog(paid, self).exec()
+        if self.cart.contains(self._cart_line):
+            self._open_cart()
             return
-        before = self.manual_discount
-        dialog = PaymentDialog(self._apply_discount_choice, self.settings.get("discounts", []), before, self)
-        accepted = dialog.exec()
-        if self.manual_discount != before:
+        if not self._paid_receipt:
+            if not self._ready_for_sale():
+                return
+            def calculate(discount):
+                return dict(self._result, selected_discount=discount, **self._quote(discount))
+
+            data = take_payment(self, self._receipt, calculate, self.settings.get("discounts", []),
+                                self.manual_discount)
+            if not data:
+                return
+            self._paid_receipt = data
+            self.manual_discount = data["result"]["selected_discount"]
             self._clear_results()
-            self._render_results(result, paper, self._result_approx, notify=False)
-        if not accepted:
-            return
-        data = self._receipt_data(result, paper)
-        data["paid"], data["change"] = dialog.paid, dialog.change
-        self._paid_receipt = data
-        self._log_sale(data)
-        ReceiptDialog(data, self).exec()
+            self._render_results(self._result, self._result_paper, self._result_approx, notify=False)
+        receipt = ReceiptDialog(self._paid_receipt, self)
+        receipt.exec()
+        receipt.deleteLater()
+
+    def _print_options(self):
+        names = [os.path.basename(p) for p in self.sources]
+        options = dict(paper=dict(self.paper), color_mode=self.print_mode, quality=self.print_quality,
+                       job_name=names[0] if len(names) == 1 else f"{len(names)} files", media=self.print_media)
+        if self.print_layout == "normal":
+            options.update(pages=self.print_pages, actual_size=self.poster_job is not None)
+        else:
+            options.update(prefs=self._duplex_values(),
+                           finish_note="Fold the stack in half and staple the middle."
+                           if self.print_layout == "booklet" else "")
+        return options
 
     def _on_print_clicked(self):
         if not self.resolved_pdf_path:
             notice(self, "warn", "Can't print", "No PDF to print. Install LibreOffice for .docx.")
             return
-        if self._selected_plan() != getattr(self, "print_pages", None):
-            notice(self, "warn", "Pages changed", "Pages changed. Press Calculate again, then print.")
+        if not self._ready_for_sale():
             return
-        names = [os.path.basename(p) for p in self.sources]
-        job_name = names[0] if len(names) == 1 else f"{len(names)} files"
-        if self.layout_mode != "normal":
-            result = print_duplex(
-                self.resolved_pdf_path, parent=self, paper=getattr(self, "paper", None),
-                color_mode=getattr(self, "print_mode", "color"),
-                quality=getattr(self, "print_quality", "standard"),
-                job_name=job_name, media=getattr(self, "print_media", ""),
-                prefs=self._duplex_values(), prefs_for=self._prefs_for_printer,
-                finish_note="Fold the stack in half and staple the middle." if self.layout_mode == "booklet" else "",
-            )
+        options = self._print_options()
+        if self.print_layout == "normal":
+            print_pdf(self.resolved_pdf_path, parent=self, **options)
+        else:
+            result = print_duplex(self.resolved_pdf_path, parent=self, prefs_for=self._prefs_for_printer, **options)
             if result:
                 self._remember_duplex(result)
-            return
-        print_pdf(
-            self.resolved_pdf_path, parent=self,
-            paper=getattr(self, "paper", None),
-            color_mode=getattr(self, "print_mode", "color"),
-            quality=getattr(self, "print_quality", "standard"),
-            job_name=job_name,
-            pages=getattr(self, "print_pages", None),
-            media=getattr(self, "print_media", ""),
-            actual_size=self.poster_job is not None,
-        )

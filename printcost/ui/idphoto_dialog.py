@@ -855,17 +855,22 @@ class IdPhotoDialog(ModalDialog):
             self.src = None
             return
 
-        for w in (self.paper_combo, self.orient_combo, self.pricing_combo):
+        for w in (self.paper_combo, self.orient_combo):
             w.currentIndexChanged.connect(self._refresh)
+        self.pricing_combo.currentIndexChanged.connect(self._refresh_price)
         self.set_combo.activated.connect(self._set_chosen)
-        for w in (self.gap_spin, self.margin_spin, self.fee_spin):
+        for w in (self.gap_spin, self.margin_spin):
             w.valueChanged.connect(self._refresh)
         self.lines_check.toggled.connect(self._refresh)
         self.easy_check.toggled.connect(self._refresh)
         self.sig_pct_spin.valueChanged.connect(self._refresh)
+        self._sheet_timer = QTimer(self)
+        self._sheet_timer.setInterval(45)
+        self._sheet_timer.setSingleShot(True)
+        self._sheet_timer.timeout.connect(self._refresh)
         for s in (self.sig_size, self.sig_dy, self.sig_dx, self.name_size):
-            s.valueChanged.connect(self._refresh)
-        self.sig_name.textChanged.connect(self._refresh)
+            s.valueChanged.connect(self._schedule_sheet)
+        self.sig_name.textChanged.connect(self._schedule_sheet)
         self._manual_key = self._geom_key()
         self._busy = False
         self._refresh()
@@ -923,15 +928,17 @@ class IdPhotoDialog(ModalDialog):
             "paper": {"name": p["name"], "width_in": p["width_in"], "height_in": p["height_in"]},
         }
 
-    def _set_source(self, path, edited=False):
+    def _set_source(self, path, edited=False, image=None, thumbnail=None):
         try:
-            img = load_image_rgb(path, keep_alpha=True)
+            img = image if image is not None else load_image_rgb(path, keep_alpha=True)
         except Exception as e:
             QMessageBox.warning(self, "Can't use this file", str(e))
             return False
         self.full_size = img.size
-        thumb = img.copy()
-        thumb.thumbnail((THUMB_PX, THUMB_PX))
+        thumb = thumbnail
+        if thumb is None:
+            thumb = img.copy()
+            thumb.thumbnail((THUMB_PX, THUMB_PX))
         self.img, self.src, self.path = thumb, img, path
         if not edited:
             self.orig_path, self.edit_state = path, None
@@ -1136,7 +1143,7 @@ class IdPhotoDialog(ModalDialog):
 
     def _edit_photo(self):
         try:
-            base = load_image_rgb(self.orig_path, keep_alpha=True)
+            base = self.src if self.path == self.orig_path else load_image_rgb(self.orig_path, keep_alpha=True)
         except Exception as e:
             QMessageBox.warning(self, "Can't use this file", str(e))
             return
@@ -1157,22 +1164,31 @@ class IdPhotoDialog(ModalDialog):
             ok, max_px = self._ask_edit_resolution(box)
             if not ok:
                 return
-            dlg = PhotoEditDialog(self, base, state, box, max_px=max_px)
+            stem = os.path.splitext(os.path.basename(self.orig_path))[0]
+            saved = {}
+
+            def save(image):
+                path = keep_path("edited", f"{stem} (edited {time.time_ns()}).png")
+                thumb = image.copy()
+                thumb.thumbnail((THUMB_PX, THUMB_PX))
+                image.save(path, "PNG", compress_level=1)
+                saved.update(path=path, thumbnail=thumb)
+
+            dlg = PhotoEditDialog(self, base, state, box, max_px=max_px, save=save)
         except Exception as e:
             QMessageBox.warning(self, "Can't open the photo editor", f"{type(e).__name__}: {e}")
             return
-        if dlg.exec() != dlg.DialogCode.Accepted:
+        accepted = dlg.exec() == dlg.DialogCode.Accepted
+        dlg.deleteLater()
+        if not accepted:
             return
         try:
             if dlg.result_image is None:
-                if not self._set_source(self.orig_path):
+                if not self._set_source(self.orig_path, image=base):
                     return
                 self.focus = tuple(orig_focus)
             else:
-                stem = os.path.splitext(os.path.basename(self.orig_path))[0]
-                path = keep_path("edited", f"{stem} (edited {int(time.time())}).png")
-                dlg.result_image.save(path, "PNG", compress_level=1)
-                if not self._set_source(path, edited=True):
+                if not self._set_source(edited=True, image=dlg.result_image, **saved):
                     return
                 self.edit_state = dlg.result_state
                 self.focus = self._focus_into_crop(orig_focus, base.size, box, aspect)
@@ -1221,9 +1237,11 @@ class IdPhotoDialog(ModalDialog):
 
     # ---------------- refresh ----------------
 
-    def _refresh(self, *_):
-        if self._busy or self.img is None:
-            return
+    def _schedule_sheet(self, *_):
+        if not self._busy and not self._sheet_timer.isActive():
+            self._sheet_timer.start()
+
+    def _refresh_price(self, *_):
         mode = self.pricing_combo.currentData()
         self.fee_spin.setEnabled(mode != "calculated")
         self.fee_label.setEnabled(mode != "calculated")
@@ -1233,6 +1251,12 @@ class IdPhotoDialog(ModalDialog):
             "per_sheet": "Replaces the calculated price of every printed sheet.",
             "per_photo": "Price for each photo. Reprinting one sheet charges only for the photos on it.",
         }[mode])
+
+    def _refresh(self, *_):
+        if self._busy or self.img is None:
+            return
+        self._sheet_timer.stop()
+        self._refresh_price()
         self.pos_reset.setEnabled(tuple(self.focus) != tuple(idphoto.DEFAULTS["focus"]))
 
         if self.manual is not None and self._geom_key() != self._manual_key:

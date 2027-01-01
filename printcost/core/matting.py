@@ -9,7 +9,7 @@ import numpy as np
 from PIL import Image, ImageFilter
 from PyQt6.QtCore import QThread, pyqtSignal
 
-from printcost.core import pricing, updater
+from printcost.core import photofx, pricing, updater
 
 MODEL_FILE = "modnet.onnx"
 MODEL_URL = "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx"
@@ -161,7 +161,7 @@ def _get_session(kind="fast"):
     return _sessions[kind]
 
 
-def _fast_matte(img):
+def _fast_matte(img, options=None):
     session = _get_session("fast")
     w, h = img.size
     if w >= h:
@@ -172,19 +172,19 @@ def _fast_matte(img):
     small = img.convert("RGB").resize((rw, rh), Image.LANCZOS)
     x = (np.asarray(small, dtype=np.float32) - 127.5) / 127.5
     x = np.ascontiguousarray(x.transpose(2, 0, 1)[None])
-    out = session.run(None, {session.get_inputs()[0].name: x})[0][0, 0]
+    out = session.run(None, {session.get_inputs()[0].name: x}, options)[0][0, 0]
     matte = Image.fromarray((np.clip(out, 0.0, 1.0) * 255.0 + 0.5).astype(np.uint8))
     return np.asarray(matte.resize((w, h), Image.BILINEAR)).copy()
 
 
-def _hq_matte(img):
+def _hq_matte(img, options=None):
     session = _get_session("hq")
     w, h = img.size
     rw = rh = HQ_LONG_SIDE
     small = img.convert("RGB").resize((rw, rh), Image.LANCZOS)
     x = (np.asarray(small, dtype=np.float32) / 255.0 - _MEAN) / _STD
     x = np.ascontiguousarray(x.transpose(2, 0, 1)[None].astype(np.float32))
-    outs = session.run(None, {session.get_inputs()[0].name: x})
+    outs = session.run(None, {session.get_inputs()[0].name: x}, options)
     out = next((o for o in outs if o.ndim == 4 and tuple(o.shape[-2:]) == (rh, rw)), outs[-1])
     prob = 1.0 / (1.0 + np.exp(-np.clip(np.squeeze(out), -30.0, 30.0)))
     matte = Image.fromarray((prob * 255.0 + 0.5).astype(np.uint8))
@@ -199,28 +199,20 @@ def merge_parts(soft, hq, detail=50):
     soft_f = soft.astype(np.float32) / 255.0
     hq_f = hq.astype(np.float32) / 255.0
 
-    def mask(a):
-        return Image.fromarray(a.astype(np.uint8) * 255)
-
-    def on(img):
-        return np.asarray(img) > 0
-
-    def size(radius):
-        return 2 * int(round(radius)) + 1
-
-    shape = mask(hq_f > 0.5)
-    gap = size(2 * d)
-    if gap > 1:
-        shape = shape.filter(ImageFilter.MaxFilter(gap)).filter(ImageFilter.MinFilter(gap))
-    shape = shape.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-    inner = on(shape.filter(ImageFilter.MinFilter(5)))
-    reach = on(shape.filter(ImageFilter.MaxFilter(7)))
-    core = mask(soft_f > 0.95)
-    near_core = np.asarray(core.filter(ImageFilter.GaussianBlur(max(1.0, 9.0 * (1 - d))))) > 8
-    hair = on(mask((soft_f > 0.05) & (soft_f < 0.95)).filter(ImageFilter.MaxFilter(size(1 + 5 * (1 - d)))))
-    crisp = on(core.filter(ImageFilter.MaxFilter(size(1 + 2 * (1 - d)))))
+    # Binary dilation and erosion are separable. Avoid repeated large 2D rank filters.
+    shape = hq_f > 0.5
+    gap = round(2 * d)
+    if gap:
+        shape = _erode(_dilate(shape, gap), gap)
+    shape = _dilate(_erode(shape, 1), 1)
+    inner = _erode(shape, 2)
+    reach = _dilate(shape, 3)
+    core = soft_f > 0.95
+    near_core = _soft_mask(core, max(1.0, 9.0 * (1 - d))) > 8
+    hair = _dilate((soft_f > 0.05) & (soft_f < 0.95), round(1 + 5 * (1 - d)))
+    crisp = _dilate(core, round(1 + 2 * (1 - d)))
     edge = reach & ~inner & (soft_f < 0.35) & ~hair & ~crisp
-    soft_edge = np.asarray(shape.filter(ImageFilter.GaussianBlur(1)), dtype=np.float32) / 255.0
+    soft_edge = _soft_mask(shape, 1).astype(np.float32) / 255.0
     out = soft_f.copy()
     out[inner & ~near_core] = 1.0
     out[edge] = np.maximum(out[edge], soft_edge[edge])
@@ -228,12 +220,30 @@ def merge_parts(soft, hq, detail=50):
     return (out * 255.0 + 0.5).astype(np.uint8), (added * 255.0 + 0.5).astype(np.uint8)
 
 
+def _dilate(mask, radius):
+    for axis in (0, 1):
+        src = mask.swapaxes(axis, 0)
+        out = src.copy()
+        for n in range(1, min(radius + 1, len(src))):
+            out[n:] |= src[:-n]
+            out[:-n] |= src[n:]
+        mask = out.swapaxes(axis, 0)
+    return mask
+
+
+def _erode(mask, radius):
+    return ~_dilate(~mask, radius)
+
+
+def _soft_mask(mask, radius):
+    img = Image.fromarray(mask.astype(np.uint8) * 255)
+    return np.asarray(img.filter(ImageFilter.GaussianBlur(radius)))
+
+
 def hq_shape(hq):
     """The big model's silhouette with rope-twist gaps closed, for the Accessory brush."""
-    m = Image.fromarray((hq > 127).astype(np.uint8) * 255)
-    m = m.filter(ImageFilter.MaxFilter(5)).filter(ImageFilter.MinFilter(5))
-    m = m.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(3))
-    return np.asarray(m.filter(ImageFilter.GaussianBlur(1))).copy()
+    mask = _erode(_dilate(hq > 127, 2), 2)
+    return _soft_mask(_dilate(_erode(mask, 1), 1), 1)
 
 
 def merge_matte(soft, hq, detail=50):
@@ -245,33 +255,55 @@ class MatteWorker(QThread):
     failed = pyqtSignal(str)
     stage = pyqtSignal(int, str)
 
-    def __init__(self, img, parent=None, hq=False):
+    def __init__(self, img, parent=None, hq=False, detail=0, soft=None, shape=None):
         super().__init__(parent)
-        self.img = img
-        self.hq = hq is True
+        self.img, self.detail = img, detail
+        self.hq = hq
+        self.soft, self.shape = soft, shape
         self._cancel = False
+        self._options = None
 
     def cancel(self):
         self._cancel = True
+        if self._options is not None:
+            self._options.terminate = True
 
     def run(self):
         try:
-            self.parts = None
+            if self.soft is None or (self.hq and self.shape is None):
+                import onnxruntime as ort
+                self._options = ort.RunOptions()
+            if self._cancel:
+                return
+            if self.soft is None:
+                self.stage.emit(5, "Finding the person…")
+                self.soft = _fast_matte(self.img, self._options)
+            if self._cancel:
+                return
+            if self.hq and self.shape is None:
+                self.stage.emit(20, "Finding accessories…")
+                try:
+                    self.shape = _hq_matte(self.img, self._options)
+                finally:
+                    _sessions.pop("hq", None)
+                    gc.collect()
+            if self._cancel:
+                return
+            self.stage.emit(92, "Finishing edges…")
+            raw = self.soft
             if self.hq:
-                self.stage.emit(5, "Finding the person...")
-                soft = _fast_matte(self.img)
-                if self._cancel:
-                    return
-                self.stage.emit(20, "Finding accessories (this is the slow part)...")
-                self.parts = (soft, _hq_matte(self.img))
-                _sessions.pop("hq", None)
-                gc.collect()
-                self.stage.emit(92, "Merging the cutout...")
-                self.done.emit(merge_matte(*self.parts))
-            else:
-                self.done.emit(_fast_matte(self.img))
+                raw, added = merge_parts(self.soft, self.shape, self.detail)
+                self.silhouette = hq_shape(self.shape)
+            if self._cancel:
+                return
+            alpha = photofx.refine_matte(np.asarray(self.img), raw)
+            if self.hq:
+                np.maximum(alpha, added, out=alpha)
+            if not self._cancel:
+                self.done.emit(alpha)
         except Exception as e:
-            self.failed.emit(str(e))
+            if not self._cancel:
+                self.failed.emit(str(e))
 
 
 class ModelDownloadWorker(QThread):

@@ -1,18 +1,18 @@
 import functools
-import gc
 import math
 import traceback
 
 import numpy as np
 from PIL import Image, ImageOps
-from PyQt6.QtCore import Qt, QEvent, QTimer, QRectF, QPointF, pyqtSignal
+from PyQt6.QtCore import Qt, QEvent, QTimer, QRectF, QPointF, pyqtSignal, QObject, QThreadPool
 from PyQt6.QtGui import QColor, QImage, QKeySequence, QPainter, QPen, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QColorDialog, QComboBox, QDialog, QFileDialog, QFrame, QHBoxLayout, QLabel,
-    QMessageBox, QProgressDialog, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget, QProgressBar
+    QMessageBox, QPushButton, QScrollArea, QSlider, QVBoxLayout, QWidget
 )
 
 from printcost.core import matting, photofx
+from printcost.core.photo_render import PhotoRender, cover
 from printcost.ui.style import BORDER, MAGENTA, PREVIEW_BG, PRIMARY
 from printcost.ui.download_dialog import DownloadDialog
 from printcost.ui.modal import ModalDialog
@@ -98,6 +98,24 @@ class NoWheelSlider(QSlider):
         super().wheelEvent(event) if self.hasFocus() else event.ignore()
 
 
+class _PhotoTask(QObject):
+    finished = pyqtSignal(object, object)
+
+    def __init__(self, fn, callback):
+        super().__init__()
+        self.fn = fn
+        self.finished.connect(callback, Qt.ConnectionType.QueuedConnection)
+        QThreadPool.globalInstance().start(self.run)
+
+    def run(self):
+        try:
+            value = self.fn()
+        except Exception as error:
+            self.finished.emit(None, error)
+        else:
+            self.finished.emit(value, None)
+
+
 class PhotoCanvas(QWidget):
     pressed = pyqtSignal(float, float)
     dragged = pyqtSignal(float, float)
@@ -107,7 +125,7 @@ class PhotoCanvas(QWidget):
 
     def __init__(self):
         super().__init__()
-        self.setMinimumSize(520, 560)
+        self.setMinimumSize(260, 240)
         self.setMouseTracking(True)
         self.pix = None          # QImage that shares memory with self.array
         self.array = None
@@ -251,15 +269,21 @@ class PhotoCanvas(QWidget):
         self.pressed.emit(*self._to_image(event.position()))
 
     def mouseMoveEvent(self, event):
+        old = self._hover
         self._hover = event.position()
         if self._panning is not None:
             start, pan0, _ = self._panning
             d = event.position() - start
             self.pan = QPointF(pan0.x() + d.x(), pan0.y() + d.y())
             self._clamp_pan()
+            self.update()
         elif self._down:
             self.dragged.emit(*self._to_image(event.position()))
-        self.update()
+        if self.mode in BRUSH_COLORS:
+            r = self.radius + 4
+            for pos in (old, self._hover):
+                if pos is not None:
+                    self.update(QRectF(pos.x() - r, pos.y() - r, r * 2, r * 2).toAlignedRect())
 
     def mouseReleaseEvent(self, event):
         if self._panning is not None and event.button() == self._panning[2]:
@@ -277,22 +301,28 @@ class PhotoCanvas(QWidget):
 class PhotoEditDialog(ModalDialog):
     movable = True
     fill = True
-    def __init__(self, parent, pil_img, state=None, box=None, max_px=photofx.MAX_EXPORT_PX):
+    def __init__(self, parent, pil_img, state=None, box=None, max_px=photofx.MAX_EXPORT_PX, save=None):
         """box = (x0, y0, x1, y1) in pil_img pixels: only this part (the head crop) is edited and returned,
         so the lighting and cutout are judged on the person, not on the whole picture.
         max_px = most pixels the returned picture may have (None = keep the original size)."""
         super().__init__(parent)
         self.max_px = max_px
+        self._save = save
+        self._closed = self._exporting = False
         self.setWindowTitle("Edit photo")
         self.box = tuple(int(v) for v in box) if box is not None else None
         if self.box is not None:
             pil_img = pil_img.crop(self.box)
-        work = pil_img.copy()
-        work.thumbnail((photofx.WORK_PX, photofx.WORK_PX), Image.LANCZOS)
+        work = pil_img.copy() if max(pil_img.size) <= photofx.WORK_PX else pil_img.resize(
+            tuple(max(1, round(n * photofx.WORK_PX / max(pil_img.size))) for n in pil_img.size),
+            Image.LANCZOS, reducing_gap=2.0)
         has_alpha = pil_img.mode == "RGBA"
-        self.full = pil_img.convert("RGB")
+        self.full = pil_img if pil_img.mode == "RGB" else pil_img.convert("RGB")
         self.work_img = work.convert("RGB")
         self.work = np.asarray(self.work_img, dtype=np.uint8).copy()
+        small = self.work_img.copy()
+        small.thumbnail((320, 320), Image.BILINEAR)
+        self._small = np.asarray(small)
         self.alpha = np.asarray(work.getchannel("A")).copy() if has_alpha else None
         self.bg = photofx.TRANSPARENT if has_alpha else photofx.BACKGROUNDS[0][1]
         self.bg_image = None
@@ -311,7 +341,7 @@ class PhotoEditDialog(ModalDialog):
         self.light_strength, self.edge_strength = 35, 60
         self.mode_buttons = {}
         self._protect = None        # unsure areas inside the person, recomputed when the cutout changes
-        self._parts = None          # (portrait matte, big-model matte) of the last high quality run
+        self._soft = self._shape = None
         self._hq_shape = None       # the big model's silhouette, used by the Accessory brush
         self._even_map = None       # light-evening map, computed on demand and when the cutout changes
         self._showing_original = False
@@ -322,18 +352,25 @@ class PhotoEditDialog(ModalDialog):
         self._brush_timer.timeout.connect(self._flush_brush)
         self._worker = None
         self._progress = None
-        self._creep = QTimer(self)
-        self._creep.setInterval(500)
-        self._creep.timeout.connect(self._creep_step)
+        self._finished = None
+        self._version = 0
+        self._running = {}
+        self._pending = set()
+        self._quick_timer = QTimer(self)
+        self._quick_timer.setSingleShot(True)
+        self._quick_timer.setInterval(16)
+        self._quick_timer.timeout.connect(lambda: self._start_preview(True))
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
-        self._timer.setInterval(30)
-        self._timer.timeout.connect(self._render)
+        self._timer.setInterval(135)
+        self._timer.timeout.connect(lambda: self._start_preview(False))
         self._restore_state(state)
         self._build()
         QShortcut(QKeySequence(QKeySequence.StandardKey.Undo), self).activated.connect(self._undo_stroke)
         self._sync_controls()
-        self._render()
+        self.canvas.set_array(self.work)
+        if self.alpha is not None or state:
+            self._render()
         self.resize(1040, 740)
 
     def _restore_state(self, state):
@@ -342,6 +379,9 @@ class PhotoEditDialog(ModalDialog):
         self.light = dict(state["light"])
         if state.get("alpha") is not None and state["alpha"].shape == self.work.shape[:2]:
             self.alpha = state["alpha"].copy()
+            self._soft, self._shape = state.get("soft"), state.get("shape")
+            self._hq_shape = state.get("silhouette")
+            self._saved_detail = state.get("detail", 0)
             self.bg = state["bg"]
             self.bg_image = state.get("bg_image")
             if self.bg == IMAGE_BG and self.bg_image is None:
@@ -367,7 +407,13 @@ class PhotoEditDialog(ModalDialog):
         self.canvas.dragged.connect(self._drag)
         self.canvas.released.connect(self._release)
         left.addWidget(self.canvas, 1)
+        self.preview_status = QLabel("Drag a slider for a quick preview. The detail returns when you pause.")
+        self.preview_status.setObjectName("muted")
+        self.preview_status.setWordWrap(True)
+        self.preview_status.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        left.addWidget(self.preview_status)
         bar = QHBoxLayout()
+        bar.setSpacing(4)
         self.compare_btn = QPushButton("Hold to see original")
         self.compare_btn.setObjectName("secondary")
         self.compare_btn.setToolTip("Hold this button, or hold the Shift key, to see the original photo")
@@ -396,10 +442,13 @@ class PhotoEditDialog(ModalDialog):
         tips = QLabel("Scroll to zoom · two-finger swipe (or drag with the middle / right button) to move around · "
                       "Ctrl+Z to undo a stroke · hold Shift to see the original")
         tips.setObjectName("muted")
+        tips.setWordWrap(True)
         left.addWidget(tips)
 
         right = QVBoxLayout()
         root.addLayout(right, 0)
+        shortcuts = QHBoxLayout()
+        right.addLayout(shortcuts)
         scroll = FitWidthScroll()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -413,6 +462,11 @@ class PhotoEditDialog(ModalDialog):
 
         def section(title):
             head = QLabel(title)
+            jump = QPushButton(title)
+            jump.setObjectName("secondary")
+            jump.setToolTip(f"Jump to {title.lower()} controls")
+            jump.clicked.connect(lambda: scroll.verticalScrollBar().setValue(head.y()))
+            shortcuts.addWidget(jump, 1)
             head.setObjectName("cardHeader")
             head.setContentsMargins(0, 18 if body.count() else 0, 0, 0)
             body.addWidget(head)
@@ -429,7 +483,7 @@ class PhotoEditDialog(ModalDialog):
         self.remove_btn = QPushButton("Remove background")
         self.remove_btn.setObjectName("primary")
         self.remove_btn.clicked.connect(self._remove_bg)
-        self.clear_btn = QPushButton("Clear")
+        self.clear_btn = QPushButton("Restore original")
         self.clear_btn.setObjectName("secondary")
         self.clear_btn.setToolTip("Go back to the original background")
         self.clear_btn.clicked.connect(self._clear_cutout)
@@ -439,17 +493,23 @@ class PhotoEditDialog(ModalDialog):
         self.hq_check = QCheckBox("High quality (slower)")
         self.hq_check.setToolTip("Better for hats, headwear, veils and other accessories")
         v.addWidget(self.hq_check)
-        self.detail_slider = self._slider(v, "Accessory detail", 0, 100, 0, self._set_detail)
+        self.stage_label = QLabel()
+        self.stage_label.setWordWrap(True)
+        self.stage_label.hide()
+        v.addWidget(self.stage_label)
+        self.hq_check.setChecked(self._hq_shape is not None)
+        self.detail_slider = self._slider(v, "Accessory detail", 0, 100, getattr(self, "_saved_detail", 0),
+                                          self._set_detail)
         self.detail_slider.setToolTip("Higher fills in accessory shapes and edges everywhere, but can make hair edges harder. "
                                       "To fix one spot only, use the Accessory brush.")
         self._detail_timer = QTimer(self)
         self._detail_timer.setSingleShot(True)
         self._detail_timer.setInterval(250)
         self._detail_timer.timeout.connect(self._remerge)
-        hint = QLabel("Runs on this PC. The photo never leaves it.")
-        hint.setObjectName("muted")
-        hint.setWordWrap(True)
-        v.addWidget(hint)
+        self.bg_hint = QLabel()
+        self.bg_hint.setObjectName("muted")
+        self.bg_hint.setWordWrap(True)
+        v.addWidget(self.bg_hint)
         sw = QHBoxLayout()
         sw.setSpacing(6)
         self.swatches = []
@@ -495,12 +555,17 @@ class PhotoEditDialog(ModalDialog):
         v.addLayout(row)
         self.brush_slider = self._slider(v, "Brush size", 3, 60, 12, self._set_brush)
         self.strength_slider = self._slider(v, "Strength", 5, 100, self.light_strength, self._set_strength)
-        self.brush_hint = QLabel("")
+        self.brush_hint = QLabel(BRUSH_HINTS["view"])
         self.brush_hint.setObjectName("muted")
         self.brush_hint.setWordWrap(True)
         v.addWidget(self.brush_hint)
 
         v = section("Lighting")
+        hint = QLabel("Try Auto first. Use Exposure for overall brightness or Shadows for dark areas. "
+                      "Reset clears lighting changes and light brush strokes.")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        v.addWidget(hint)
         self.light_sliders = {}
         for key, label in LIGHT_SLIDERS:
             self.light_sliders[key] = self._slider(v, label, -100, 100, self.light.get(key, 0),
@@ -533,7 +598,7 @@ class PhotoEditDialog(ModalDialog):
         cancel = QPushButton("Cancel")
         cancel.setObjectName("secondary")
         cancel.clicked.connect(self.reject)
-        ok = QPushButton("Use this photo")
+        self.ok = ok = QPushButton("Use this photo")
         ok.setObjectName("cta")
         ok.clicked.connect(self._accept)
         buttons.addWidget(cancel)
@@ -597,19 +662,28 @@ class PhotoEditDialog(ModalDialog):
 
     def _sync_controls(self):
         has = self.alpha is not None
+        busy = isinstance(self._worker, matting.MatteWorker)
         hq_ready = has and self._hq_shape is not None
         for w in (self.clear_btn, self.custom_btn, self.transparent_btn, self.image_btn, *[b for b, _ in self.swatches]):
             w.setEnabled(has)
         for s in (self.feather_slider, self.shrink_slider, self.sharp_slider):
             self._enable_slider(s, has)
-        self._enable_slider(self.detail_slider, has and self._parts is not None)
+        self._enable_slider(self.detail_slider, hq_ready and not busy)
+        self.hq_check.setEnabled(not busy)
+        self.stage_label.setVisible(busy)
+        self.bg_hint.setText("Choose a color, transparent background or image. Use the brush to fix edges."
+                             if has else "Remove the background first to unlock colors and edge controls. "
+                             "High quality helps with hats and accessories. Processing stays on this PC.")
+        self.brush_combo.setEnabled(not busy)
+        self.clear_btn.setEnabled(has and not busy)
+        self.ok.setEnabled(not busy and not self._detail_timer.isActive())
         model = self.brush_combo.model()
         for i in range(self.brush_combo.count()):
             m = self.brush_combo.itemData(i)
             if m in CUTOUT_MODES:
                 model.item(i).setEnabled(hq_ready if m == "accessory" else has)
-        self.undo_btn.setEnabled(bool(self._undo))
-        self.remove_btn.setText("Redo cutout" if has else "Remove background")
+        self.undo_btn.setEnabled(bool(self._undo) and not busy)
+        self.remove_btn.setText("Cancel cutout" if busy else "Redo cutout" if has else "Remove background")
         mode = self.canvas.mode
         if (mode in CUTOUT_MODES and not has) or (mode == "accessory" and not hq_ready):
             self._set_mode("view")
@@ -635,40 +709,82 @@ class PhotoEditDialog(ModalDialog):
 
     # ---------------- rendering ----------------
 
-    @guarded
-    def _render(self, fast=False):
-        if self._lit_dirty:
-            self._lit_global = photofx.apply_lighting(self.work, self.light, self._get_even_map())
-            self._lit = photofx.apply_local_light(self._lit_global, self.light_map)
-            self._lit_dirty = False
+    def _frame(self):
+        # Brushes edit these maps in place. Workers only read their own snapshots.
+        return PhotoRender(self.work, dict(self.light), self.light_map.copy(),
+                           None if self.alpha is None else self.alpha.copy(), self.edge_map.copy(),
+                           self.feather / 10, self.shrink, self.sharp, self.bg, self.bg_image,
+                           even=self._even_map, protect=self._protect, finished=self._finished,
+                           background=self._bg_cache.get(self.work_img.size) if self.bg == IMAGE_BG else None,
+                           lit_global=None if self._lit_dirty else self._lit_global,
+                           lit=None if self._lit_dirty else self._lit.copy())
+
+    def _invalidate(self):
+        self._version += 1
+        self._pending.clear()
+        self._quick_timer.stop()
+        self._timer.stop()
+
+    def _schedule_preview(self):
+        self.preview_status.setText("Quick preview · Detail returns when you pause.")
+        self._version += 1
+        self._pending.discard(False)
+        if not self._quick_timer.isActive():
+            self._quick_timer.start()
+        self._timer.start()
+
+    def _render(self):
+        self._invalidate()
         if self._showing_original:
-            view = self.work
-        elif self.alpha is None:
-            view = self._lit
+            self.preview_status.setText("Original photo · Release to see your changes.")
+            self.canvas.set_array(self.work)
         else:
-            a = photofx.finish_alpha(self.alpha, self.feather / 10, self.shrink, self.sharp, 1.0,
-                                     self._get_protect(), self.edge_map)
-            if self.bg == photofx.TRANSPARENT:
-                view = photofx.over_checker(photofx.compose_transparent(self._lit, a, clean=not fast))
+            self._start_preview(False)
+
+    @guarded
+    def _start_preview(self, quick):
+        if self._closed or self._exporting or self._showing_original or self._last is not None:
+            return
+        if quick and not self._timer.isActive():
+            return
+        # Bound the queue to one moving preview and one clean pass, always using the latest settings.
+        if quick in self._running:
+            self._pending.add(quick)
+            return
+        if not quick:
+            self.preview_status.setText("Updating preview…")
+        frame = self._frame()
+        small = self._small if quick else None
+        task = _PhotoTask(lambda: frame.preview(small), self._preview_done)
+        self._running[quick] = (task, self._version, frame)
+
+    @guarded
+    def _preview_done(self, view, error):
+        if self._closed:
+            return
+        quick = self.sender() is self._running.get(True, (None,))[0]
+        task, version, frame = self._running.pop(quick)
+        current = (self._timer.isActive() if quick else version == self._version)
+        if current and not self._showing_original and not self._exporting and self._last is None:
+            if error is not None:
+                self._report_error(error, "preview")
             else:
-                view = photofx.compose(self._lit, a, self._bg_value(*self.work.shape[:2]), clean=not fast)
-        self.canvas.set_array(view)
-
-    def _get_even_map(self):
-        if not self.light.get("even"):
-            return None
-        if self._even_map is None:
-            self._even_map = photofx.make_even_map(self.work, self.alpha)
-        return self._even_map
-
-    def _get_protect(self):
-        if self._protect is None and self.alpha is not None:
-            self._protect = photofx.interior_mask(self.alpha)
-        return self._protect
+                if not quick:
+                    self.preview_status.setText("Preview ready · Click “Use this photo” to apply your edits.")
+                    self._lit_global, self._lit = frame.lit_global, frame.lit
+                    self._lit_dirty = False
+                    self._protect, self._finished = frame.protect, frame.finished
+                    if self.bg == IMAGE_BG and frame.background is not None:
+                        self._bg_cache[self.work_img.size] = frame.background
+                if version == self._version:
+                    self._even_map = frame.even
+                self.canvas.set_array(view)
+        if quick in self._pending:
+            self._pending.remove(quick)
+            self._start_preview(quick)
 
     def _alpha_changed(self):
-        self._protect = None
-        self._even_map = None
+        self._protect = self._finished = self._even_map = None
         if self.light.get("even"):
             self._lit_dirty = True
 
@@ -721,30 +837,29 @@ class PhotoEditDialog(ModalDialog):
             return photofx.hex_to_rgb(self.bg)
         arr = self._bg_cache.get((w, h))
         if arr is None:
-            src = self.bg_image
-            k = max(w / src.width, h / src.height)
-            r = src.resize((max(w, round(src.width * k)), max(h, round(src.height * k))), Image.LANCZOS)
-            x, y = (r.width - w) // 2, (r.height - h) // 2
-            arr = np.asarray(r.crop((x, y, x + w, y + h)), dtype=np.uint8)
+            arr = cover(self.bg_image, (w, h))
             if cache:
                 self._bg_cache[(w, h)] = arr
         return arr if box is None else arr[box[1]:box[3], box[0]:box[2]]
 
     def _set_feather(self, v):
         self.feather = v
-        self._timer.start()
+        self._finished = None
+        self._schedule_preview()
 
     def _set_shrink(self, v):
         self.shrink = v
-        self._timer.start()
+        self._finished = None
+        self._schedule_preview()
 
     def _set_sharp(self, v):
         self.sharp = v
-        self._timer.start()
+        self._finished = None
+        self._schedule_preview()
 
     def _clear_cutout(self):
+        self._detail_timer.stop()
         self.alpha = None
-        self._parts = None
         self._hq_shape = None
         self.edge_map[:] = 0
         self._alpha_changed()
@@ -753,6 +868,9 @@ class PhotoEditDialog(ModalDialog):
         self._render()
 
     def _remove_bg(self):
+        if isinstance(self._worker, matting.MatteWorker):
+            self._cancel_matte()
+            return
         err = matting.runtime_error()
         if err:
             QMessageBox.warning(self, "Background remover", err)
@@ -834,110 +952,72 @@ class PhotoEditDialog(ModalDialog):
         self._run_matte(True)
 
     def _run_matte(self, hq=False):
-        self._progress = QProgressDialog("Removing the background...", None, 0, 100 if hq else 0, self)
-        bar = QProgressBar(self._progress)
-        bar.setTextVisible(False)
-        self._progress.setBar(bar)
-        self._progress.setWindowTitle("Please wait")
-        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
-        self._progress.setMinimumDuration(0)
-        self._progress.setAutoClose(False)
-        self._progress.setAutoReset(False)
-        if hq:
-            self._progress.setValue(0)
-        self._progress.setFixedSize(440, 110)
-        self._progress.canceled.connect(self._cancel_matte)
-        self._progress.show()
-        worker = matting.MatteWorker(self.work_img, self, hq=hq)
-        if hq:
-            worker.stage.connect(self._matte_stage)
+        self._detail_timer.stop()
+        worker = matting.MatteWorker(self.work_img, self, hq=hq, detail=self.detail_slider.value(),
+                                     soft=self._soft, shape=self._shape)
+        worker.stage.connect(self._matte_stage)
         worker.done.connect(self._matte_done)
         worker.failed.connect(self._matte_failed)
+        worker.finished.connect(worker.deleteLater)
         self._worker = worker
+        self.stage_label.setText("Preparing cutout… You can adjust lighting while you wait.")
+        self._sync_controls()
         worker.start(worker.Priority.LowPriority)
 
     def _matte_stage(self, value, text):
-        if self._progress is None:
-            return
-        self._progress.setValue(value)
-        self._progress.setLabelText(text)
-        if value == 20:
-            self._creep.start()
-        else:
-            self._creep.stop()
-
-    def _creep_step(self):
-        if self._progress is None or self._progress.value() >= 90:
-            self._creep.stop()
-            return
-        v = self._progress.value()
-        self._progress.setValue(v + max(1, (90 - v) // 20))
+        if self.sender() is self._worker:
+            self.stage_label.setText(text + " You can adjust lighting while you wait.")
 
     def _cancel_matte(self):
-        w = self._worker
-        if not isinstance(w, matting.MatteWorker) or not w.isRunning():
+        worker = self._worker
+        if not isinstance(worker, matting.MatteWorker):
             return
-        w.cancel()
-        for sig in (w.done, w.failed, w.stage):
-            try:
-                sig.disconnect()
-            except TypeError:
-                pass
-        w.setParent(None)
-        _orphans.append(w)
-        w.finished.connect(lambda: _orphans.remove(w))
         self._worker = None
-        self._close_progress()
-
-    def _matte_done(self, alpha):
-        self._creep.stop()
-        if self._progress is not None:
-            self._progress.setLabelText("Finishing the cutout...")
-            QApplication.processEvents()
-        try:
-            self._matte_apply(alpha)
-        finally:
-            self._close_progress()
+        worker.cancel()
+        if worker.isRunning():
+            worker.setParent(None)
+            _orphans.append(worker)
+            worker.destroyed.connect(lambda: _orphans.remove(worker))
+        self._sync_controls()
 
     @guarded
-    def _matte_apply(self, alpha):
-        self._parts = getattr(self._worker, "parts", None)
-        self._hq_shape = matting.hq_shape(self._parts[1]) if self._parts else None
-        if self._parts:
-            self._apply_merge()
-        else:
-            self.alpha = photofx.refine_matte(self.work, alpha)    # snap the soft model output to the real edges
-            self.edge_map[:] = 0
-            self._alpha_changed()
+    def _matte_done(self, alpha):
+        worker = self.sender()
+        if worker is None or worker is not self._worker or self._closed:
+            return
+        self._worker = None
+        self._soft, self._shape = worker.soft, worker.shape
+        self._hq_shape = worker.silhouette if worker.hq else None
+        self.alpha = alpha
+        self.edge_map[:] = 0
+        self._alpha_changed()
         self._undo.clear()
         self._sync_controls()
         self._render()
 
-    def _apply_merge(self):
-        merged, added = matting.merge_parts(*self._parts, self.detail_slider.value())
-        self.alpha = np.maximum(photofx.refine_matte(self.work, merged), added)
-        self.edge_map[:] = 0
-        self._alpha_changed()
-
     def _set_detail(self, v):
         self._detail_timer.start()
+        self.ok.setEnabled(False)
 
     def _remerge(self):
-        if self._parts is None or self.alpha is None:
+        self.ok.setEnabled(True)
+        if self._hq_shape is None or self.alpha is None:
             return
         if self._undo:
             QMessageBox.information(self, "Accessory detail",
-                                    "Set this before using the brush. Click Remove background again to redo the cutout.")
+                                    "Set this before using the brush. Click Redo cutout to reset the cutout.")
             return
-        self._apply_merge()
-        self._render()
+        self._run_matte(True)
 
     def _matte_failed(self, msg):
-        self._close_progress()
+        if self._worker is None or self.sender() is not self._worker or self._closed:
+            return
+        self._worker = None
+        self._sync_controls()
         QMessageBox.warning(self, "Couldn't remove the background", msg)
 
     def _close_progress(self):
-        self._creep.stop()
+        self._worker = None
         if self._progress is not None:
             try:
                 self._progress.canceled.disconnect()
@@ -1010,7 +1090,7 @@ class PhotoEditDialog(ModalDialog):
         else:
             m = int(3 * self.feather / 10) + 14          # extra border so the edge blur matches the rest
             X0, Y0, X1, Y1 = max(0, box[0] - m), max(0, box[1] - m), min(w, box[2] + m), min(h, box[3] + m)
-            prot = self._get_protect()
+            prot = self._protect
             a = photofx.finish_alpha(self.alpha[Y0:Y1, X0:X1], self.feather / 10, self.shrink, self.sharp, 1.0,
                                      None if prot is None else prot[Y0:Y1, X0:X1], self.edge_map[Y0:Y1, X0:X1])
             if self.bg == photofx.TRANSPARENT:
@@ -1019,7 +1099,10 @@ class PhotoEditDialog(ModalDialog):
             else:
                 piece = photofx.compose(self._lit[Y0:Y1, X0:X1], a, self._bg_value(h, w, (X0, Y0, X1, Y1)), clean=False)
             self.canvas.array[y0:y1, x0:x1] = piece[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0]
-        self.canvas.update()
+        rect = self.canvas._rect()
+        scale = self.canvas.image_scale()
+        self.canvas.update(QRectF(rect.x() + x0 * scale, rect.y() + y0 * scale,
+                                  (x1 - x0) * scale, (y1 - y0) * scale).toAlignedRect().adjusted(-2, -2, 2, 2))
 
     def _snapshot(self):
         return (None if self.alpha is None else self.alpha.copy(), self.light_map.copy(), self.edge_map.copy())
@@ -1030,17 +1113,18 @@ class PhotoEditDialog(ModalDialog):
         if mode == "pick":
             self._pick(x, y)
             return
-        if mode in LIGHT_BRUSHES:
-            if self._lit_dirty:
-                self._render()
-        elif self.alpha is None or (mode == "accessory" and self._hq_shape is None):
+        if isinstance(self._worker, matting.MatteWorker) or self._showing_original:
             return
+        if mode not in LIGHT_BRUSHES and (self.alpha is None or (mode == "accessory" and self._hq_shape is None)):
+            return
+        self._invalidate()
         self._undo.append(self._snapshot())
         del self._undo[:-UNDO_LIMIT]
         self.undo_btn.setEnabled(True)
         self._last = (x, y)
         self._dab(x, y)
-        self._brush_timer.start()
+        if not self._brush_timer.isActive():
+            self._brush_timer.start()
 
     @guarded
     def _drag(self, x, y):
@@ -1052,20 +1136,25 @@ class PhotoEditDialog(ModalDialog):
             t = i / steps
             self._dab(lx + (x - lx) * t, ly + (y - ly) * t)
         self._last = (x, y)
-        self._brush_timer.start()
+        if not self._brush_timer.isActive():
+            self._brush_timer.start()
 
     @guarded
     def _release(self):
         if self._last is not None:
             self._last = None
             self._brush_timer.stop()
-            self._dirty = None
+            self._flush_brush()
             if self.canvas.mode in ("restore", "erase", "accessory"):
                 self._alpha_changed()
+            elif self.canvas.mode in EDGE_BRUSHES:
+                self._finished = None
+            elif self.canvas.mode in LIGHT_BRUSHES:
+                self._lit_dirty = True
             self._render()          # one full-quality pass (with edge color cleanup) when the stroke ends
 
     def _undo_stroke(self):
-        if self._undo and self._last is None:
+        if self._undo and self._last is None and not isinstance(self._worker, matting.MatteWorker):
             alpha, self.light_map, self.edge_map = self._undo.pop()
             if alpha is not None:
                 self.alpha = alpha
@@ -1079,7 +1168,7 @@ class PhotoEditDialog(ModalDialog):
     def _set_light(self, key, v):
         self.light[key] = v
         self._lit_dirty = True
-        self._timer.start()
+        self._schedule_preview()
 
     def _auto(self):
         self.light.update(photofx.auto_lighting(self.work, self.alpha))
@@ -1133,72 +1222,60 @@ class PhotoEditDialog(ModalDialog):
 
     # ---------------- result ----------------
 
-    def _export(self, max_px="default"):
-        """The finished picture. max_px = most pixels it may have (None = the original size)."""
-        if max_px == "default":
-            max_px = self.max_px
-        full = self.full
-        k = math.sqrt(max_px / (full.width * full.height)) if max_px else 1.0
-        if k < 1:
-            full = full.resize((round(full.width * k), round(full.height * k)), Image.LANCZOS)
-        out = photofx.light_full(np.asarray(full, dtype=np.uint8), self.light, self._get_even_map(), self.light_map)
-        if self.alpha is not None:
-            a = photofx.export_alpha(out, self.alpha, self.feather / 10, self.shrink, self.sharp, self.edge_map)
-            if self.bg == photofx.TRANSPARENT:
-                out = photofx.compose_transparent(out, a, clean=True)
-            else:
-                out = photofx.compose(out, a, self._bg_value(*out.shape[:2], cache=False), clean=True)
-            del a
-        return Image.fromarray(out)
-
-    def _export_safely(self):
-        """Returns (picture, note) or (None, None) when it failed. A big picture can run out of memory:
-        then it is retried at half the pixels, up to three times, and the person is told."""
-        px = self.full.width * self.full.height
-        if self.max_px:
-            px = min(px, self.max_px)
-        first = px
-        error = None
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            for attempt in range(4):
-                try:
-                    img = self._export(None if attempt == 0 and not self.max_px else px)
-                    note = None if px == first else (
-                        f"The computer ran out of memory at full size, so the edited photo was made smaller "
-                        f"({img.width} x {img.height} px). Choose a lower resolution next time for big photos.")
-                    return img, note
-                except MemoryError as e:
-                    error = e
-                    gc.collect()
-                    px = int(px / 2)
-                    if px < 1_500_000:
-                        break
-                except Exception as e:
-                    traceback.print_exc()
-                    error = e
-                    break
-        finally:
-            QApplication.restoreOverrideCursor()
-        QMessageBox.warning(self, "Couldn't finish the photo",
-                            f"{type(error).__name__}: {error}\n\nTry again with a lower resolution (the "
-                            "picture size question when you press Edit photo).")
-        return None, None
-
     def _accept(self):
-        changed = self.alpha is not None or not photofx.is_default_light(self.light) or bool(self.light_map.any())
-        if changed:
-            image, note = self._export_safely()
-            if image is None:
-                return                     # stay in the editor; nothing is lost
-            self.result_image = image
-            self.result_state = {
-                "alpha": None if self.alpha is None else self.alpha.copy(),
-                "bg": self.bg, "bg_image": self.bg_image, "feather": self.feather, "shrink": self.shrink, "sharp": self.sharp,
-                "box": self.box,
-                "light": dict(self.light),
-                "light_map": self.light_map.copy(), "edge_map": self.edge_map.copy(),
-            }
-            if note:
-                QMessageBox.information(self, "Photo made smaller", note)
+        if not self.ok.isEnabled() or self._exporting:
+            return
+        if self.alpha is None and photofx.is_default_light(self.light) and not self.light_map.any():
+            self.accept()
+            return
+        self._invalidate()
+        self._exporting = True
+        self.preview_status.setText("Applying your edits at the selected resolution…")
+        self.ok.setText("Finishing photo…")
+        self.setEnabled(False)
+        frame, full, px, save = self._frame(), self.full, self.max_px, self._save
+        self._export_task = _PhotoTask(lambda: frame.finish(full, px, save), self._export_done)
+
+    def _export_done(self, result, error):
+        self._export_task = None
+        self._exporting = False
+        self.setEnabled(True)
+        self.ok.setText("Use this photo")
+        if error is not None:
+            self._report_error(error, "finishing photo")
+            self._render()
+            return
+        self.result_image, reduced = result
+        self.result_state = {
+            "alpha": self.alpha,
+            "soft": self._soft, "shape": self._shape, "silhouette": self._hq_shape,
+            "detail": self.detail_slider.value(),
+            "bg": self.bg, "bg_image": self.bg_image, "feather": self.feather, "shrink": self.shrink,
+            "sharp": self.sharp, "box": self.box, "light": dict(self.light),
+            "light_map": self.light_map, "edge_map": self.edge_map,
+        }
+        if reduced:
+            w, h = self.result_image.size
+            QMessageBox.information(self, "Photo made smaller",
+                                    f"Memory was low. The edited photo was reduced to {w} × {h} pixels.")
         self.accept()
+
+    def done(self, code):
+        if self._exporting:
+            return
+        self._closed = True
+        self._invalidate()
+        self._brush_timer.stop()
+        self._detail_timer.stop()
+        if isinstance(self._worker, matting.ModelDownloadWorker):
+            worker = self._worker
+            self._worker = None
+            worker.cancel()
+            if worker.isRunning():
+                worker.setParent(None)
+                _orphans.append(worker)
+                worker.finished.connect(worker.deleteLater)
+                worker.destroyed.connect(lambda: _orphans.remove(worker))
+        else:
+            self._cancel_matte()
+        super().done(code)

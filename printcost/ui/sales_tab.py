@@ -22,7 +22,8 @@ SPENT = "#cbd5e1"
 SERIES = {
     "paper": ("Paper", "#00aeef"),
     "ink": ("Ink", "#ec008c"),
-    "markup": ("Percentages", YELLOW),
+    "markup": ("Expenses & profit", YELLOW),
+    "services": ("Service costs", "#8559bc"),
     "fee": ("Flat fees", "#0e7490"),
     "other": ("Other", "#94a3b8"),
 }
@@ -108,8 +109,9 @@ def _cell(text, color=None, bold=False):
 
 def _sum(rows):
     t = {"total": 0.0, "jobs": 0, "pages": 0, "ink": 0.0, "paper": 0.0, "fee": 0.0, "discount": 0.0, "cats": {}}
+    t.update(services=0.0, tracked=0, profit=0.0)
     for v in rows:
-        for k in ("total", "jobs", "pages", "ink", "paper", "fee", "discount"):
+        for k in ("total", "jobs", "pages", *saleslog.AMOUNTS):
             t[k] += v.get(k, 0)
         for c, a in (v.get("cats") or {}).items():
             t["cats"][c] = t["cats"].get(c, 0.0) + a
@@ -117,10 +119,14 @@ def _sum(rows):
 
 
 def _parts(t):
-    markup = sum(t["cats"].values())
-    other = t["total"] - t["paper"] - t["ink"] - markup - t["fee"]
-    return {"paper": t["paper"], "ink": t["ink"], "markup": markup, "fee": t["fee"],
-            "other": other if abs(other) >= 0.5 else 0.0}
+    parts = {k: t[k] for k in ("paper", "ink", "services", "fee")}
+    parts["markup"] = max(0.0, sum(t["cats"].values()))
+    # This chart shows only covered revenue. Full expense amounts stay in the banks.
+    amount = sum(parts.values())
+    if amount > t["total"] and amount:
+        parts = {k: v * t["total"] / amount for k, v in parts.items()}
+    parts["other"] = max(0, t["total"] - amount)
+    return parts
 
 
 def _delta(cur, prev, label, note=True):
@@ -223,12 +229,15 @@ class SalesTab(QWidget):
         kpis = QHBoxLayout()
         kpis.setSpacing(12)
         self.kpi_revenue = KpiCard("Revenue", "#0891b2")
-        self.kpi_jobs = KpiCard("Jobs", "#ec008c")
-        self.kpi_avg = KpiCard("Average per job", "#d4a300")
+        self.kpi_jobs = KpiCard("Orders", "#ec008c")
+        self.kpi_avg = KpiCard("Average per order", "#d4a300")
         self.kpi_discount = KpiCard("Discounts given", "#64748b")
         for card in (self.kpi_revenue, self.kpi_jobs, self.kpi_avg, self.kpi_discount):
             kpis.addWidget(card, 1)
         root.addLayout(kpis)
+        self.profit = QLabel()
+        self.profit.setWordWrap(True)
+        root.addWidget(self.profit)
 
         chart_card, cl = _card()
         cl.addLayout(_heading("Revenue by month", "Last 12 months, by where the money comes from"))
@@ -253,7 +262,7 @@ class SalesTab(QWidget):
 
         pct_card, pl = _card()
         head = QHBoxLayout()
-        head.addLayout(_heading("Percentages", "By Settings percentage"))
+        head.addLayout(_heading("Expenses & profit", "Operating costs and remaining profit"))
         head.addStretch()
         self.pct_total = QLabel("0.00")
         self.pct_total.setStyleSheet(f"font-size: 20px; font-weight: 800; color: {TEXT};")
@@ -305,14 +314,14 @@ class SalesTab(QWidget):
 
         month_card, mc = _card()
         mc.addLayout(_heading("Monthly sales", "Kept for as long as you like"))
-        self.month_table = _table(["Month", "Jobs", "Pages", "Revenue", "Paper", "Ink"])
+        self.month_table = _table(["Month", "Orders", "Pages", "Revenue", "Paper", "Ink", "Est. profit"])
         mc.addWidget(self.month_table)
         root.addWidget(month_card)
 
         recent_card, rl = _card()
-        rl.addLayout(_heading("Recent receipts", f"The last {saleslog.MAX_RECENT} printed jobs. "
+        rl.addLayout(_heading("Recent receipts", f"The last {saleslog.MAX_RECENT} orders. "
                               "Double-click one to open its receipt, or press Edit to remove some."))
-        self.recent_table = _table(["When", "Receipt no.", "Job", "Total"])
+        self.recent_table = _table(["When", "Receipt no.", "Order", "Total", "Est. profit"])
         self.recent_table.cellDoubleClicked.connect(lambda row, _c: self._open(row))
         rl.addWidget(self.recent_table)
         row = QHBoxLayout()
@@ -424,6 +433,10 @@ class SalesTab(QWidget):
             card.set(value, delta, color, values)
         self.kpi_discount.set(f"{cur['discount']:,.2f}", "Already taken off revenue", MUTED,
                               [t["discount"] for _, t in series])
+        self.profit.setStyleSheet(f"font-weight: 700; color: {NEGATIVE if cur['profit'] < 0 else POSITIVE};")
+        self.profit.setText(f"Estimated net profit   {cur['profit']:,.2f}   ·   "
+                            f"{cur['tracked']} of {cur['jobs']} orders with recorded costs. "
+                            "Earlier sales keep their original allocations.")
 
         bars = []
         used = set()
@@ -473,7 +486,8 @@ class SalesTab(QWidget):
         biggest = max((v for _, v in cats), default=0.0)
         self.pct_total.setText(f"{sum(cur['cats'].values()):,.2f}")
         self.pct_bars.set_rows([
-            {"label": name, "segments": [(v / biggest if biggest > 0 else 0, SERIES["markup"][1])],
+            {"label": name, "segments": [(max(0, v) / biggest if biggest > 0 else 0, SERIES["markup"][1])],
+             "value_color": NEGATIVE if v < 0 else None,
              "value": f"{v:,.2f}", "note": f"{v / rev * 100:.0f}%" if rev > 0 else ""}
             for name, v in cats
         ])
@@ -481,7 +495,7 @@ class SalesTab(QWidget):
     def _fill_banks(self):
         self._banks = saleslog.banks()
         balance = sum(b[4] for b in self._banks)
-        self.bank_sub.setText("All time. Paper, ink and each percentage add to their bank with every sale, "
+        self.bank_sub.setText("All time. Each sale funds estimated costs, with the remainder added to profit, "
                               f"and buying supplies takes money out.  Total in banks: {balance:,.2f}.  "
                               "Click a bank, then Spend from bank.")
         rows = []
@@ -525,7 +539,8 @@ class SalesTab(QWidget):
         for i, (key, v) in enumerate(shown):
             label = datetime.strptime(key, "%Y-%m").strftime("%B %Y")
             values = (label, str(v["jobs"]), str(v["pages"]), f"{v['total']:,.2f}",
-                      f"{v.get('paper', 0):,.2f}", f"{v.get('ink', 0):,.2f}")
+                      f"{v.get('paper', 0):,.2f}", f"{v.get('ink', 0):,.2f}",
+                      f"{v['profit']:,.2f}" if v.get("tracked") else "—")
             for col, text in enumerate(values):
                 self.month_table.setItem(i, col, _cell(text))
         _fit_height(self.month_table, 12)
@@ -541,7 +556,9 @@ class SalesTab(QWidget):
             job = e.get("files") or e.get("kind", "")
             if e.get("kind") and e["kind"] != "Print":
                 job = f"{e['kind']}: {job}" if e.get("files") else e["kind"]
-            for col, text in enumerate((when, number, job, f"{e.get('total', 0):,.2f}")):
+            profit = (e.get("added") or {}).get("profit")
+            for col, text in enumerate((when, number, job, f"{e.get('total', 0):,.2f}",
+                                        f"{profit:,.2f}" if profit is not None else "—")):
                 item = _cell(text)
                 if col == 2:
                     item.setToolTip(job)

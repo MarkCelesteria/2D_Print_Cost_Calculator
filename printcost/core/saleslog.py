@@ -3,12 +3,13 @@ import os
 import uuid
 from datetime import datetime
 
-from printcost.core import pricing
+from printcost.core import orders, pricing
 
 MAX_RECENT = 100
 CATEGORIES = [("labor", "Labor"), ("maintenance", "Maintenance"), ("electricity", "Electricity"),
               ("spoilage", "Spoilage"), ("printer", "Printer"), ("profit", "Profit")]
-BANKS = [("paper", "Paper"), ("ink", "Ink")] + CATEGORIES
+BANKS = [("paper", "Paper"), ("ink", "Ink"), ("services", "Service costs")] + CATEGORIES
+AMOUNTS = ("ink", "paper", "fee", "discount", "services", "profit", "tracked")
 _PATH = os.path.join(os.path.dirname(pricing.SETTINGS_PATH), "sales.json")
 
 
@@ -20,7 +21,7 @@ def _default(o):
     return str(o)
 
 
-def _load():
+def _load(strict=False):
     try:
         with open(_PATH, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -28,8 +29,12 @@ def _load():
             if not isinstance(data.get("spends"), list):
                 data["spends"] = []
             return data
-    except (OSError, ValueError):
+        raise ValueError("The sales log has an unexpected format. Check sales.json before continuing.")
+    except FileNotFoundError:
         pass
+    except (OSError, ValueError):
+        if strict:
+            raise
     return {"months": {}, "recent": [], "spends": []}
 
 
@@ -48,20 +53,15 @@ def _num(v):
 
 
 def _parts(result):
-    """Splits what the customer paid into paper, ink and the Settings percentages.
-    Shares are scaled by total/gross so they already reflect any discount."""
-    total, gross = _num(result.get("total")), _num(result.get("gross"))
-    f = total / gross if gross > 0 else 1.0
-    parts = {"ink": 0.0, "paper": 0.0, "fee": 0.0, "cats": {k: 0.0 for k, _ in CATEGORIES}}
-    if result.get("poster_fee") is not None:
-        parts["fee"] = total
-    else:
-        parts["ink"] = _num(result.get("ink_total")) * f
-        parts["paper"] = _num(result.get("paper_total")) * f
-        amounts = result.get("category_amounts") or {}
-        for k, _ in CATEGORIES:
-            parts["cats"][k] = _num(amounts.get(k)) * f
-    return parts
+    """Allocate the estimated costs first. Any shortfall comes out of profit."""
+    costs = result["costs"]
+    amounts = {key: orders.money(costs.get(key, 0)) for key, _ in BANKS if key != "profit"}
+    # Assign any fraction-of-a-cent rounding difference to the largest expense.
+    key = max(amounts, key=amounts.get)
+    amounts[key] = orders.money(amounts[key] + result["estimated_cost"] - sum(amounts.values()))
+    amounts["profit"] = result["estimated_profit"]
+    cats = {key: amounts.pop(key) for key, _ in CATEGORIES}
+    return dict(amounts, cats=cats, fee=0.0, profit=result["estimated_profit"], tracked=1)
 
 
 def _when(value, fallback):
@@ -89,17 +89,17 @@ def log_sale(receipt):
     stored["result"] = {k: v for k, v in result.items() if k != "all_coverage"}
     kind = "ID photos" if receipt.get("idphoto") else "Poster" if receipt.get("poster") else "Print"
 
-    added = {"total": round(total, 2), "pages": pages, "ink": round(parts["ink"], 2),
-             "paper": round(parts["paper"], 2), "fee": round(parts["fee"], 2),
-             "discount": round(_num(result.get("discount_amount")), 2),
-             "cats": {k: round(v, 2) for k, v in parts["cats"].items()}}
+    if result.get("items"):
+        kind = "Order" if pages else "Services"
+    added = dict(parts, total=round(total, 2), pages=pages,
+                 discount=round(_num(result.get("discount_amount")), 2))
 
-    data = _load()
+    data = _load(strict=True)
     m = data["months"].setdefault(when.strftime("%Y-%m"), {"total": 0.0, "jobs": 0, "pages": 0})
     m["total"] = round(m["total"] + added["total"], 2)
     m["jobs"] += 1
     m["pages"] += pages
-    for k in ("ink", "paper", "fee", "discount"):
+    for k in AMOUNTS:
         m[k] = round(m.get(k, 0.0) + added[k], 2)
     cats = m.setdefault("cats", {})
     for k, v in added["cats"].items():
@@ -134,7 +134,7 @@ def _tidy(x):
 def delete_sales(ids):
     """Removes receipts from the recent list and takes their amounts back out of the monthly totals."""
     ids = set(ids)
-    data = _load()
+    data = _load(strict=True)
     keep = []
     for e in data["recent"]:
         if e.get("id") not in ids:
@@ -151,7 +151,7 @@ def delete_sales(ids):
         m["total"] = _tidy(m.get("total", 0) - a.get("total", 0))
         m["jobs"] = max(0, m.get("jobs", 0) - 1)
         m["pages"] = max(0, m.get("pages", 0) - a.get("pages", 0))
-        for k in ("ink", "paper", "fee", "discount"):
+        for k in AMOUNTS:
             m[k] = _tidy(m.get(k, 0) - a.get(k, 0))
         cats = m.setdefault("cats", {})
         for c, v in (a.get("cats") or {}).items():
@@ -164,7 +164,7 @@ def delete_sales(ids):
 
 def add_spend(bank, amount, note=""):
     """Takes `amount` out of a bank (e.g. buying a pack of A4 paper from the Paper bank)."""
-    data = _load()
+    data = _load(strict=True)
     data["spends"].insert(0, {
         "id": uuid.uuid4().hex[:8],
         "ts": datetime.now().isoformat(timespec="seconds"),
@@ -177,7 +177,7 @@ def add_spend(bank, amount, note=""):
 
 def delete_spends(ids):
     ids = set(ids)
-    data = _load()
+    data = _load(strict=True)
     data["spends"] = [s for s in data["spends"] if s.get("id") not in ids]
     _save(data)
 
@@ -194,6 +194,7 @@ def banks():
     for m in data["months"].values():
         earned["paper"] += m.get("paper", 0)
         earned["ink"] += m.get("ink", 0)
+        earned["services"] += m.get("services", 0)
         for c, v in (m.get("cats") or {}).items():
             if c in earned:
                 earned[c] += v

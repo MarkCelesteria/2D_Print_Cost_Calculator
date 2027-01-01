@@ -88,6 +88,7 @@ class MainWindow(QMainWindow):
         corner = QWidget()
         corner_layout = QHBoxLayout(corner)
         corner_layout.setContentsMargins(0, 4, 14, 4)
+        corner_layout.addWidget(self.calc_tab.cart_btn)
         corner_layout.addWidget(self.calc_tab.refresh_btn)
         tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         tabs.currentChanged.connect(lambda i: corner.setVisible(i == 0))
