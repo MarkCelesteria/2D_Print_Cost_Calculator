@@ -1,0 +1,25 @@
+name: Check Windows release
+
+on:
+  release:
+    types: [published, edited, deleted]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check the latest stable release has a complete installer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" | jq -e '
+            select(.draft == false and .prerelease == false)
+            | .assets[]
+            | select(.name == "PrintCostCalculator-Setup.exe" and .state == "uploaded" and .size > 0)
+            | select(.digest | startswith("sha256:"))
+            | {name, size, digest}'

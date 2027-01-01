@@ -224,8 +224,9 @@ app and save any earlier builds you need before starting. The build script repla
 
 Publish a stable GitHub release tagged with the app version (for example, `v2.1.0`) and attach
 `PrintCostCalculator-Setup.exe`. The updater and the [installer page](https://markcelesteria.github.io/2D_Print_Cost_Calculator/)
-use that same file. The **Windows installer page** workflow checks the latest stable download's size and
-SHA-256, then deploys the page through GitHub Pages. A failed check leaves the last deployment in place.
+use that same file. **Check Windows release** checks for a complete installer and triggers **Windows installer
+page** on the main branch. The page workflow verifies the download's size and SHA-256, then deploys the page
+through GitHub Pages. A failed check leaves the last deployment in place.
 To retry after replacing a release asset, open **Actions → Windows installer page → Run workflow** on main.
 
 ## Right-click "Calculate Print Cost" on any file

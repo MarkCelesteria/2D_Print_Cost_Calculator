@@ -7,8 +7,11 @@ on:
       - "site/**"
       - "tools/build_site.py"
       - ".github/workflows/installer-page.yml"
-  release:
-    types: [published, released, edited, deleted]
+  # Pages accepts deployments from main. workflow_run uses the default branch
+  # even when the check was triggered by a release tag.
+  workflow_run:
+    workflows: ["Check Windows release"]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -20,6 +23,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
