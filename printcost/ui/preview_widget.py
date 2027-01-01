@@ -23,7 +23,8 @@ def _on_checker(img, tile=10):
 def pil_to_qpixmap(pil_img):
     if pil_img.mode in ("RGBA", "LA"):
         pil_img = _on_checker(pil_img)
-    pil_img = pil_img.convert("RGB")
+    if pil_img.mode != "RGB":
+        pil_img = pil_img.convert("RGB")
     data = pil_img.tobytes("raw", "RGB")
     qimg = QImage(data, pil_img.width, pil_img.height, pil_img.width * 3, QImage.Format.Format_RGB888)
     return QPixmap.fromImage(qimg)

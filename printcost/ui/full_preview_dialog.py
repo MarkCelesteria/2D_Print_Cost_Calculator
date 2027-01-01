@@ -12,7 +12,7 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import QPainter, QColor, QFont, QPixmap, QPen, QPainterPath, QDrag, QCursor, QImage, QShortcut, QKeySequence, QKeyEvent
 
 from printcost.core.analyzer import (
-    render_pdf_page, apply_preview_mode, format_page_ranges, get_pdf_page_inches, fit_page_to_paper,
+    fitz, render_preview, render_pdf_page, apply_preview_mode, format_page_ranges, fit_page_to_paper,
     is_image, IMAGE_EXTS
 )
 from printcost.core.pdf_editor import PdfEditor, export_pdf
@@ -55,17 +55,29 @@ class RenderAllPagesWorker(QThread):
 
     def run(self):
         size = (int(STRIP_PAGE_SIZE[0] * self.zoom), int(STRIP_PAGE_SIZE[1] * self.zoom))
-        for i in self.order:
-            if self.abort:
-                return
-            img = render_pdf_page(self.pdf_path, i, max_size=size, scale=1.2 * self.zoom)
-            if self.abort:
-                return
-            img = apply_preview_mode(img, self.mode)
-            if self.fit_paper:
-                img = fit_page_to_paper(img, get_pdf_page_inches(self.pdf_path, i),
-                                        self.fit_paper["width_in"], self.fit_paper["height_in"], max_size=size)
-            self.page_ready.emit(i, img, self.zoom)
+        try:
+            doc = fitz.open(self.pdf_path)
+        except Exception:
+            for i in self.order:
+                self.page_ready.emit(i, None, self.zoom)
+            return
+        with doc:
+            for i in self.order:
+                if self.abort:
+                    return
+                try:
+                    page = doc[i]
+                    img = render_preview(page, size, 1.2 * self.zoom)
+                    img = apply_preview_mode(img, self.mode)
+                    if self.fit_paper:
+                        inches = (page.rect.width / 72, page.rect.height / 72)
+                        img = fit_page_to_paper(img, inches, self.fit_paper["width_in"],
+                                                self.fit_paper["height_in"], max_size=size)
+                except Exception:
+                    img = None
+                if self.abort:
+                    return
+                self.page_ready.emit(i, img, self.zoom)
 
 
 def _mark_not_included(pm):
@@ -1093,7 +1105,7 @@ class FullPreviewDialog(QDialog):
 
         self.scroll.setWidget(container)
 
-        # loading screen (shown until every page is rendered), then the pages
+        # Show the first page as soon as it is ready, while the rest render.
         loading = QWidget()
         loading.setObjectName("stripContainer")
         loading_layout = QVBoxLayout(loading)
@@ -1193,8 +1205,9 @@ class FullPreviewDialog(QDialog):
         self._seen.add(index)
         self.loading_bar.setValue(len(self._seen))
         self.loading_label.setText(f"Preparing preview... {len(self._seen)} of {self.page_count}")
-        if len(self._seen) == self.page_count and self.stack.currentIndex() == 0:
+        if self.stack.currentIndex() == 0:
             self.stack.setCurrentIndex(1)
+        if len(self._seen) == self.page_count:
             self.edit_btn.setEnabled(self.can_edit)
 
     def _render_order(self):
@@ -1702,7 +1715,7 @@ class FullPreviewDialog(QDialog):
         lbl = PageLabel(i, self._items_for, self._page_size, f"Loading page {i + 1}...")
         lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
         lbl.setScaledContents(True)  # Qt stretches the page smoothly, and only for pages on screen
-        lbl.setMinimumHeight(200)
+        lbl.setFixedSize(round(STRIP_PAGE_SIZE[0] * self.zoom), round(STRIP_PAGE_SIZE[1] * self.zoom))
         lbl.accept_files = self.can_edit
         lbl.edit = self.edit_mode
         lbl.changed.connect(self._on_changed)

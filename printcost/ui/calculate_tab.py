@@ -18,7 +18,7 @@ from printcost.core.analyzer import (render_pdf_page, apply_preview_mode, comput
                       parse_page_ranges, parse_page_plan, format_page_ranges, format_page_plan, group_copies, has_copies,
                       get_document_page_size, closest_paper,
                       get_pdf_page_inches, fit_page_to_paper, SUPPORTED_EXTS, IMAGE_EXTS, is_image,
-                      get_pdf_page_count)
+                      get_pdf_page_count, inspect_pdf)
 from printcost.ui.full_preview_dialog import FullPreviewDialog
 from printcost.ui.print_helper import print_pdf, print_duplex
 from printcost.ui.receipt import ReceiptDialog
@@ -89,6 +89,8 @@ class CalculateTab(QWidget):
         self.sources = []
         self._load_id = 0
         self._analysis_cache = {}
+        self._scan_source = None
+        self._thumbnails = {}
         self._calc_load_id = 0
         self._loading = False
         self._workers = []
@@ -493,8 +495,7 @@ class CalculateTab(QWidget):
         self._update_poster_box()
         self.sources = []
         self.manual_discount = None
-        self._load_id += 1
-        self._analysis_cache = {}
+        self._reset_document_work()
         self.doc_size = None
         self.paper_note.hide()
         self.pages_input.clear()
@@ -658,13 +659,15 @@ class CalculateTab(QWidget):
             self._clear_results()
             self._start_load()
 
-    def _detect_paper(self):
+    def _detect_paper(self, sizes=None):
         """Read the document's page size, pre-select the closest paper and flag a mismatch."""
         is_new = getattr(self, "_new_document", False)
         self._new_document = False
         self.doc_size = None
         self._paper_auto_note = ""
-        if self.resolved_pdf_path and (self.poster_job or not any(is_image(p) for p in self.sources)):
+        if sizes is not None:
+            self.doc_size = sizes[0]
+        elif self.resolved_pdf_path and (self.poster_job or not any(is_image(p) for p in self.sources)):
             try:
                 self.doc_size = get_document_page_size(self.resolved_pdf_path)
             except Exception:
@@ -722,11 +725,11 @@ class CalculateTab(QWidget):
         ps = sorted((paper["width_in"], paper["height_in"]))
         return None if max(abs(ps[0] - size[0]), abs(ps[1] - size[1])) <= 0.15 else paper
 
-    def _prepare_preview(self, img, page_index):
+    def _prepare_preview(self, img, page_index, inches=None):
         img = apply_preview_mode(img, self._current_mode())
         paper = self._fit_paper()
         if paper is not None and img is not None:
-            size = get_pdf_page_inches(self.resolved_pdf_path, page_index)
+            size = inches or get_pdf_page_inches(self.resolved_pdf_path, page_index)
             if size:
                 img = fit_page_to_paper(img, size, paper["width_in"], paper["height_in"], max_size=(256, 336))
         return img
@@ -735,17 +738,32 @@ class CalculateTab(QWidget):
         name = self.paper_combo.currentText()
         return next((p for p in self.settings["paper_sizes"] if p["name"] == name), None)
 
+    def _reset_document_work(self):
+        self._load_id += 1
+        self._layout_token += 1
+        self._layout_busy = self._calc_after_layout = False
+        self._analysis_cache.clear()
+        self._scan_source = None
+        self._thumbnails.clear()
+        if self.load_worker is not None:
+            self.load_worker.requestInterruption()
+        if self.worker is not None:
+            self.worker.cancel()
+            self.worker = None
+        self._set_calculating(False)
+
     def _start_load(self, auto_calculate=False):
         paper = self._current_paper()
         if paper is None:
             QMessageBox.warning(self, "No paper size", "Please add a paper size in Settings first.")
             return
-        self._load_id += 1
+        self._reset_document_work()
         load_id = self._load_id
         self._clear_results()
         self._set_badges()
-        self._analysis_cache = {}
         self._loading = True
+        self._calc_after_load = auto_calculate
+        self.status_label.setText("Opening files…")
         self.preview.show_placeholder("Loading preview...")
         self.page_label.setText("Loading...")
         self.prev_btn.setEnabled(False)
@@ -753,6 +771,7 @@ class CalculateTab(QWidget):
         self.full_preview_btn.setEnabled(False)
         self.scan_btn.setEnabled(False)
         self.resolved_pdf_path = None
+        self._layout_base = None
         self.page_count = 1
         self.current_page = 0
 
@@ -761,29 +780,39 @@ class CalculateTab(QWidget):
             fill=self.fit_combo.currentIndex() == 1,
             per_page=int(self.per_page_combo.currentText()),
         )
-        worker.ready.connect(lambda *args: self._on_document_loaded(*args, auto_calculate=auto_calculate, load_id=load_id))
-        worker.warning.connect(lambda msg: QMessageBox.warning(self, "Heads up", msg))
+        worker.ready.connect(lambda *args: self._on_document_loaded(*args, auto_calculate=self._calc_after_load,
+                                                                    load_id=load_id))
+        worker.warning.connect(lambda msg: load_id == self._load_id and QMessageBox.warning(self, "Heads up", msg))
+        worker.progress.connect(self._on_import_progress)
         worker.finished.connect(lambda: self._workers.remove(worker))
         self._workers.append(worker)
         self.load_worker = worker
         worker.start()
 
-    def _on_document_loaded(self, pdf_path, page_count, first_page_img, is_approx, auto_calculate=False, load_id=None):
+    def _on_import_progress(self, index, total):
+        if self.sender() is self.load_worker and self._loading:
+            self.page_label.setText(f"Opening file {index} of {total}…")
+
+    def _on_document_loaded(self, pdf_path, page_count, first_page_img, is_approx, sizes=None,
+                            auto_calculate=False, load_id=None):
         if load_id != self._load_id:
             return
         self._loading = False
+        self.status_label.setText("")
         self.resolved_pdf_path = pdf_path
         self.original_pdf_path = pdf_path
         self._layout_base = pdf_path
-        if self.worker is None or not self.worker.isRunning():
+        if not any(w.isRunning() and w is not self.sender() for w in self._workers):
             cleanup_temp_dirs(keep_path=pdf_path)
-        self._detect_paper()
+        self._detect_paper(sizes)
         self.page_count = page_count
         self.current_page = 0
         self.is_approx = is_approx
 
         if first_page_img is not None:
-            self.preview.show_image(self._prepare_preview(first_page_img, 0))
+            inches = sizes[1] if sizes else None
+            self._thumbnails[0] = (first_page_img, inches)
+            self.preview.show_image(self._prepare_preview(first_page_img, 0, inches))
         else:
             self.preview.show_placeholder(
                 "No preview available\n(install LibreOffice for .docx previews)"
@@ -801,7 +830,7 @@ class CalculateTab(QWidget):
 
         if self._pending_options is not None:
             self._finish_restore()
-        elif auto_calculate:
+        elif auto_calculate and (pdf_path or self.file_path.lower().endswith(".docx")):
             self._calculate()
 
     def _update_input_states(self):
@@ -906,8 +935,13 @@ class CalculateTab(QWidget):
             self._show_current_page()
 
     def _show_current_page(self):
-        img = render_pdf_page(self.resolved_pdf_path, self.current_page)
-        self.preview.show_image(self._prepare_preview(img, self.current_page))
+        if self.current_page not in self._thumbnails:
+            img = render_pdf_page(self.resolved_pdf_path, self.current_page)
+            if len(self._thumbnails) >= 8:
+                self._thumbnails.pop(next(iter(self._thumbnails)))
+            self._thumbnails[self.current_page] = (img, None)
+        img, inches = self._thumbnails[self.current_page]
+        self.preview.show_image(self._prepare_preview(img, self.current_page, inches))
         self._update_page_label()
         self._update_nav_buttons()
 
@@ -989,7 +1023,7 @@ class CalculateTab(QWidget):
             before = after = None
         self.resolved_pdf_path = path
         self._layout_base = path
-        self._analysis_cache = {}
+        self._reset_document_work()
         self.page_count = page_count
         self.current_page = min(self.current_page, page_count - 1)
         self.pages_input.setText(format_page_ranges(included) if included else "")
@@ -1118,7 +1152,8 @@ class CalculateTab(QWidget):
         self.resolved_pdf_path = path
         self.page_count = count
         self.current_page = 0
-        self._analysis_cache = {}
+        self._analysis_cache.clear()
+        self._thumbnails.clear()
         self.manual_discount = None
         self._clear_results()
         self._update_input_states()
@@ -1263,8 +1298,7 @@ class CalculateTab(QWidget):
     def _adopt_poster(self, pdf_path, job, tile=0):
         """Use the tiled PDF like any loaded document: preview, price, print and receipt all work on it."""
         try:
-            count = get_pdf_page_count(pdf_path)
-            first = render_pdf_page(pdf_path, 0)
+            count, first, sizes = inspect_pdf(pdf_path)
         except Exception as e:
             QMessageBox.warning(self, "Couldn't open the poster", str(e))
             return
@@ -1274,11 +1308,11 @@ class CalculateTab(QWidget):
         self.file_path = job["source"]
         self.manual_discount = None
         self._clear_results()
-        self._load_id += 1
+        self._reset_document_work()
         if job["spec"]["paper"]["name"] != self.paper_combo.currentText():
             self._select_paper(job["spec"]["paper"]["name"])
         self._new_document = False
-        self._on_document_loaded(pdf_path, count, first, False, load_id=self._load_id)
+        self._on_document_loaded(pdf_path, count, first, False, sizes, load_id=self._load_id)
         self.pages_input.clear()
         self.file_label.setText(os.path.basename(job["source"]))
         self._set_badges("ID photos" if job.get("kind") == "id" else "Poster")
@@ -1372,7 +1406,8 @@ class CalculateTab(QWidget):
             QMessageBox.warning(self, "No file", "Please select a file first.")
             return
         if self._loading:
-            self.status_label.setText("Still preparing files, try again in a moment...")
+            self._calc_after_load = True
+            self.status_label.setText("The price will be calculated as soon as the files open.")
             return
         single_docx = len(self.sources) == 1 and self.file_path.lower().endswith(".docx")
         if not self.resolved_pdf_path and not single_docx:
@@ -1426,8 +1461,22 @@ class CalculateTab(QWidget):
         min_color = pricing.size_rule(size, "min_color", self.settings.get("min_price_color"))
         max_price = pricing.size_rule(size, "max", self.settings.get("max_price_per_page"))
 
+        # A PDF can be replaced in place while the order is open. Never combine
+        # cached pages from an older revision with a newly scanned page.
+        source = self.resolved_pdf_path or self.file_path
+        try:
+            stat = os.stat(source)
+            revision = (source, stat.st_size, stat.st_mtime_ns)
+        except OSError:
+            revision = None
+        if revision is None or (self._scan_source is not None and revision != self._scan_source):
+            self._analysis_cache.clear()
+            self._thumbnails.clear()
+        self._scan_source = revision
         cached = self._analysis_cache.get(mode)
-        if cached is not None:
+        coverage = cached[0] if cached is not None else None
+        if coverage is not None and all(n <= len(coverage) and coverage[n - 1] is not None
+                                        for n in (selected_pages or range(1, len(coverage) + 1))):
             self._set_calculating(False)
             coverage, cached_approx = cached
             chosen = coverage if not selected_pages else [coverage[n - 1] for n in selected_pages]
@@ -1453,8 +1502,10 @@ class CalculateTab(QWidget):
             min_price_color=min_color,
             color_threshold_pct=self.settings.get("color_threshold_pct", 0.5),
             pages=selected_pages, black_mix=black_mix,
-            max_price=max_price, sheets=sheets,
+            max_price=max_price, sheets=sheets, cached=coverage,
         )
+        self._workers.append(self.worker)
+        self.worker.finished.connect(lambda w=self.worker: self._workers.remove(w))
         self.worker.progress.connect(self._on_progress)
         self.worker.succeeded.connect(self._on_success)
         self.worker.failed.connect(self._on_failure)
@@ -1478,13 +1529,18 @@ class CalculateTab(QWidget):
             self.status_label.setText("Cancelling...")
 
     def _on_cancelled(self):
+        if self.sender() is not self.worker:
+            return
         self._set_calculating(False)
         self.status_label.setText("Cancelled.")
 
     def _on_progress(self, cur, total):
-        self.status_label.setText(f"Analyzing page {cur} of {total}...")
+        if self.sender() is self.worker:
+            self.status_label.setText(f"Analyzed {cur} of {total} new pages…")
 
     def _on_failure(self, msg):
+        if self.sender() is not self.worker:
+            return
         self._set_calculating(False)
         self.status_label.setText("")
         QMessageBox.critical(self, "Error", msg)
@@ -1562,11 +1618,13 @@ class CalculateTab(QWidget):
         self._calculate()
 
     def _on_success(self, result, is_approx):
+        if self.sender() is not self.worker:
+            return
         self._set_calculating(False)
         if self._calc_load_id != self._load_id or self._calc_options != self._current_options():
             self.status_label.setText("Document or options changed. Please calculate again.")
             return
-        self._analysis_cache[self.print_mode] = (result["all_coverage"], is_approx)
+        self._analysis_cache[self.print_mode] = (result.pop("all_coverage"), is_approx)
         self.status_label.setText("Done." + (" (approximate estimate)" if is_approx else ""))
         self._render_results(result, self.paper, is_approx)
         self._save_history(result)

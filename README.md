@@ -30,6 +30,18 @@ Current version: see `APP_VERSION` in `printcost/core/updater.py`.
 - **Automatic updates** — checks GitHub releases daily, verifies the download's checksum, and the installed Windows app can update itself.
 - **Right-click "Calculate Print Cost"** — optional, see `docs/add_context_menu.reg`.
 
+## Opening and pricing files
+
+Drop files on **Calculate** or choose **Browse files**. For a batch, the page label shows which file is
+opening. You can press **Calculate Cost** while the files load and the price will appear when they are ready.
+**Full Preview** shows the first page while the remaining pages load. Editing becomes available once the
+preview is complete.
+
+For part of a PDF, enter a selection in **Pages (copies)** before calculating. For example, `1-2 (3), 8`
+prices seven printed pages and only scans three distinct pages. Changing the selection scans only missing
+pages for that color mode. The app still measures every pixel at 150 DPI. Reopening a document clears
+the scan and thumbnail caches.
+
 ## Orders and checkout
 
 1. Calculate a job and choose **Add to cart**. Repeat for each job. The cart keeps a temporary copy of each prepared PDF with its own print settings, layout and page selection.

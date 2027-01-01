@@ -42,9 +42,10 @@ def _is_newer(mine, theirs):
 def _wait_until_gone(seconds=10):
     end = time.time() + seconds
     while time.time() < end:
+        # Give the running copy a chance to close its listener before polling it.
+        time.sleep(0.2)
         if _send({"action": "ping"}) is None:
             return True
-        time.sleep(0.2)
     return False
 
 
@@ -97,12 +98,16 @@ class InstanceServer(QObject):
         QLocalServer.removeServer(SERVER_NAME)
         return self._server.listen(SERVER_NAME)
 
+    def close(self):
+        self._server.close()
+
     def _on_connection(self):
         sock = self._server.nextPendingConnection()
-        sock.readyRead.connect(lambda: self._on_message(sock))
+        sock.readyRead.connect(self._on_message)
         sock.disconnected.connect(sock.deleteLater)
 
-    def _on_message(self, sock):
+    def _on_message(self):
+        sock = self.sender()
         try:
             msg = json.loads(bytes(sock.readAll()).decode("utf-8"))
         except ValueError:
@@ -113,4 +118,5 @@ class InstanceServer(QObject):
         if action == "show":
             self.activate.emit(msg.get("file") or "")
         elif action == "quit":
+            sock.disconnectFromServer()
             self.quit_requested.emit()

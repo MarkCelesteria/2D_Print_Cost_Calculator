@@ -38,6 +38,14 @@ PICK_FILTER = "Pictures (" + " ".join(f"*{e}" for e in IMAGE_EXTS) + ")"
 THUMB_PX = 1600
 
 
+def _thumbnail(image):
+    scale = min(1.0, THUMB_PX / max(image.size))
+    if scale == 1.0:
+        return image
+    size = tuple(max(1, round(d * scale)) for d in image.size)
+    return image.resize(size, Image.Resampling.BICUBIC, reducing_gap=2)
+
+
 def keep_path(kind, name, days=30):
     folder = os.path.join(pricing.user_data_dir(), kind)
     os.makedirs(folder, exist_ok=True)
@@ -935,10 +943,7 @@ class IdPhotoDialog(ModalDialog):
             QMessageBox.warning(self, "Can't use this file", str(e))
             return False
         self.full_size = img.size
-        thumb = thumbnail
-        if thumb is None:
-            thumb = img.copy()
-            thumb.thumbnail((THUMB_PX, THUMB_PX))
+        thumb = thumbnail if thumbnail is not None else _thumbnail(img)
         self.img, self.src, self.path = thumb, img, path
         if not edited:
             self.orig_path, self.edit_state = path, None
@@ -1169,8 +1174,7 @@ class IdPhotoDialog(ModalDialog):
 
             def save(image):
                 path = keep_path("edited", f"{stem} (edited {time.time_ns()}).png")
-                thumb = image.copy()
-                thumb.thumbnail((THUMB_PX, THUMB_PX))
+                thumb = _thumbnail(image)
                 image.save(path, "PNG", compress_level=1)
                 saved.update(path=path, thumbnail=thumb)
 
@@ -1458,7 +1462,7 @@ class IdPhotoDialog(ModalDialog):
         spec = self._spec()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
-            pdf, info = idphoto.build_pdf(self.path, spec)
+            pdf, info = idphoto.build_pdf(self.path, spec, source_image=self.src)
         except Exception as e:
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(self, "Couldn't build the sheets", str(e))

@@ -652,7 +652,7 @@ def load_signature(path):
 
 # ---------------- building the PDF ----------------
 
-def build_pdf(source_path, spec):
+def build_pdf(source_path, spec, source_image=None):
     """Returns (pdf_path, info). One PDF page per sheet, at the real paper size, so it prints at 100%.
     info = {"sheets", "photos", "counts", "landscape"}"""
     if fitz is None:
@@ -660,25 +660,27 @@ def build_pdf(source_path, spec):
     err = validate(spec)
     if err:
         raise AnalysisError(err)
-    img = load_image_rgb(source_path, keep_alpha=True)
+    img = source_image if source_image is not None else load_image_rgb(source_path, keep_alpha=True)
     sig = load_signature(spec["signature_path"]) if spec.get("signature_path") else None
     landscape, sheets = best_plan(spec)
     sw, sh = sheet_size(spec["paper"], landscape)
-    streams = {}
+    image_refs = {}
     out = fitz.Document()
     try:
         for placed in sheets:
             pg = out.new_page(width=sw * 72, height=sh * 72)
             for x, y, w, h, idx in placed:
-                if idx not in streams:
+                rect = fitz.Rect(x * 72, y * 72, (x + w) * 72, (y + h) * 72)
+                if idx not in image_refs:
                     buf = io.BytesIO()
                     cell = render_cell(img, spec["entries"][idx], spec["focus"], spec, sig, IMAGE_DPI)
                     if cell.mode == "RGBA":
                         cell.save(buf, "PNG", dpi=(300, 300))
                     else:
                         cell.save(buf, "JPEG", quality=95, dpi=(300, 300))
-                    streams[idx] = buf.getvalue()
-                pg.insert_image(fitz.Rect(x * 72, y * 72, (x + w) * 72, (y + h) * 72), stream=streams[idx])
+                    image_refs[idx] = pg.insert_image(rect, stream=buf.getvalue())
+                else:
+                    pg.insert_image(rect, xref=image_refs[idx])
             if spec.get("lines"):
                 shape = pg.new_shape()
                 for (x1, y1), (x2, y2) in cut_segments(spec, placed):

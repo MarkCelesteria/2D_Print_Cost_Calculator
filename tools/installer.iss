@@ -12,6 +12,9 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher=MarkCelesteria
 AppPublisherURL=https://github.com/MarkCelesteria/2D_Print_Cost_Calculator
+AppSupportURL=https://github.com/MarkCelesteria/2D_Print_Cost_Calculator/issues
+AppUpdatesURL=https://markcelesteria.github.io/2D_Print_Cost_Calculator/
+DisableWelcomePage=no
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -26,6 +29,9 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 VersionInfoVersion={#AppVersion}.0
+
+[Messages]
+WelcomeLabel2=This will install [name/ver] for your Windows account.%n%nIf you're updating, finish any open or held orders first. Setup closes the app during installation. Your saved settings and sales history stay on this PC.
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; GroupDescription: "Shortcuts:"

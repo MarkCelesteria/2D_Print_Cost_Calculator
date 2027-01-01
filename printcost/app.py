@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplashScreen
 )
 from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor, QAction, QDesktopServices, QPen, QPainterPath, QFont
-from PyQt6.QtCore import Qt, QTimer, QUrl, QRectF
+from PyQt6.QtCore import Qt, QThread, QTimer, QUrl, QRectF
 
 from printcost.ui.style import QSS, TEXT, MUTED, BORDER, CMYK_COLORS, CmykBar
 from printcost.ui.download_dialog import DownloadDialog
@@ -288,7 +288,17 @@ class MainWindow(QMainWindow):
 
     def _exit_app(self):
         self.tray_icon.hide()
-        QApplication.instance().quit()
+        QApplication.instance().exit(0)
+
+    def stop_workers(self):
+        """Keep Qt objects and temporary PDFs alive until their workers are done."""
+        self._update_timer.stop()
+        if self._download_worker is not None:
+            self._download_worker.cancel()
+        self.calc_tab._reset_document_work()
+        for worker in list(self.calc_tab._workers) + self.findChildren(QThread):
+            if worker.isRunning():
+                worker.wait()
 
     def handle_second_launch(self, path):
         self._show_from_tray()
@@ -357,7 +367,8 @@ def main():
     app.setQuitOnLastWindowClosed(False)
     app.setStyle("Fusion")
     app.setStyleSheet(QSS)
-    app.installEventFilter(NumericFocus(app))
+    focus = NumericFocus(app)
+    app.installEventFilter(focus)
 
     args = sys.argv[1:]
     start_minimized = "--minimized" in args
@@ -400,7 +411,6 @@ def main():
     from printcost.ui.settings_tab import SettingsTab
     from printcost.ui.sales_tab import SalesTab
 
-    app.aboutToQuit.connect(cleanup_temp_dirs)
     cleanup_old_temp_dirs()
     import threading
     from printcost.core import history
@@ -411,6 +421,17 @@ def main():
     if instance.listen():
         instance.activate.connect(window.handle_second_launch)
         instance.quit_requested.connect(window._exit_app)
+
+    def shutdown():
+        # Drain workers and dispose of the window while Qt can still process
+        # deferred deletions, before Python starts tearing down signal handlers.
+        app.removeEventFilter(focus)
+        window.stop_workers()
+        instance.close()
+        window.deleteLater()
+        cleanup_temp_dirs()
+
+    app.aboutToQuit.connect(shutdown)
     if not start_minimized:
         window.show()
         splash.finish(window)
